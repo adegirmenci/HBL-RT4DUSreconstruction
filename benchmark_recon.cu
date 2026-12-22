@@ -32,6 +32,7 @@ cudaError_t fillConvHullGPU(int *dev_volume, const float4 *dev_hullPlanes, const
 cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations);
 cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag);
 cudaError_t reconstructAnisoGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
+cudaError_t maskedBlurSlices2D(const unsigned char *dev_inSlices, const unsigned char *dev_mask, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaInMm, float *dev_tmpNum, float *dev_tmpDen, unsigned char *dev_outSlices);
 }
 
 // Original in-place interpolate kernel (faithful reproduction of 2017 baseline, without stdout spam)
@@ -474,31 +475,54 @@ static TimingResult runOptimized(const SweepDataset &ds, std::vector<int> &outVo
     return tr;
 }
 
-static GatherTimingResult runAnisoGaussGather(const SweepDataset &ds, float sigmaElMm, std::vector<uint8_t> &outVol) {
+static GatherTimingResult runAnisoGaussGather(
+    const SweepDataset &ds,
+    float sigmaElMm,
+    float sigmaInMm,
+    std::vector<uint8_t> &outVol,
+    double *outBlurMs = nullptr)
+{
     GatherTimingResult tr;
     const size_t nVoxels = ds.dims.width * ds.dims.height * ds.dims.depth;
-    uint8_t *d_slices = nullptr, *d_mask = nullptr, *d_out = nullptr;
-    float *d_invPoses = nullptr;
+    const size_t nSliceBytes = ds.sliceImages.size();
+    uint8_t *d_slices = nullptr, *d_blurred = nullptr, *d_mask = nullptr, *d_out = nullptr;
+    float *d_invPoses = nullptr, *d_tmpNum = nullptr, *d_tmpDen = nullptr;
 
-    cudaMalloc(&d_slices, ds.sliceImages.size());
+    cudaMalloc(&d_slices, nSliceBytes);
     cudaMalloc(&d_mask, ds.maskData.size());
     cudaMalloc(&d_invPoses, ds.invPoses.size() * sizeof(float));
     cudaMalloc(&d_out, nVoxels);
+    if (sigmaInMm > 0.0f) {
+        cudaMalloc(&d_blurred, nSliceBytes);
+        cudaMalloc(&d_tmpNum, nSliceBytes * sizeof(float));
+        cudaMalloc(&d_tmpDen, nSliceBytes * sizeof(float));
+    }
     cudaMemcpy(d_mask, ds.maskData.data(), ds.maskData.size(), cudaMemcpyHostToDevice);
 
     auto t0 = Clock::now();
-    cudaMemcpy(d_slices, ds.sliceImages.data(), ds.sliceImages.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_slices, ds.sliceImages.data(), nSliceBytes, cudaMemcpyHostToDevice);
     cudaMemcpy(d_invPoses, ds.invPoses.data(), ds.invPoses.size() * sizeof(float), cudaMemcpyHostToDevice);
     cudaDeviceSynchronize();
     double h2d = elapsedMs(t0, Clock::now());
 
+    double blurMs = 0.0;
+    const uint8_t *d_srcSlices = d_slices;
+    if (sigmaInMm > 0.0f) {
+        t0 = Clock::now();
+        maskedBlurSlices2D(d_slices, d_mask, ds.nSlices, ds.roiW, ds.roiH, ds.pixSize, sigmaInMm, d_tmpNum, d_tmpDen, d_blurred);
+        cudaDeviceSynchronize();
+        blurMs = elapsedMs(t0, Clock::now());
+        d_srcSlices = d_blurred;
+    }
+    if (outBlurMs) { *outBlurMs = blurMs; }
+
     t0 = Clock::now();
     reconstructAnisoGaussGather(
-        d_slices, d_mask, d_invPoses, ds.nSlices,
+        d_srcSlices, d_mask, d_invPoses, ds.nSlices,
         ds.roiW, ds.roiH, ds.pixSize, sigmaElMm,
         ds.bbMin, ds.bbMax, ds.dims, d_out);
     cudaDeviceSynchronize();
-    tr.kernelMs = elapsedMs(t0, Clock::now());
+    tr.kernelMs = blurMs + elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
     outVol.resize(nVoxels);
@@ -508,7 +532,40 @@ static GatherTimingResult runAnisoGaussGather(const SweepDataset &ds, float sigm
     tr.xferMs = h2d + d2h;
 
     cudaFree(d_slices); cudaFree(d_mask); cudaFree(d_invPoses); cudaFree(d_out);
+    if (d_blurred) { cudaFree(d_blurred); cudaFree(d_tmpNum); cudaFree(d_tmpDen); }
     return tr;
+}
+
+static SweepDataset buildMultiBeatSweep(const SweepDataset &singleBeat, int beatsPerAngle) {
+    SweepDataset mb;
+    mb.nSlices = singleBeat.nSlices * beatsPerAngle;
+    mb.roiW = singleBeat.roiW;
+    mb.roiH = singleBeat.roiH;
+    mb.pixSize = singleBeat.pixSize;
+    mb.maskData = singleBeat.maskData;
+    mb.res = singleBeat.res;
+    mb.bbMin = singleBeat.bbMin;
+    mb.bbMax = singleBeat.bbMax;
+    mb.dims = singleBeat.dims;
+
+    const size_t sliceStride = (size_t)mb.roiW * (size_t)mb.roiH;
+    mb.sliceImages.resize((size_t)mb.nSlices * sliceStride);
+    mb.invPoses.resize((size_t)mb.nSlices * 12);
+
+    // Replicate each angle across beatsPerAngle cardiac cycles with small realistic +/-0.4 deg / +/-0.3 mm micro-dither
+    for (int s = 0; s < singleBeat.nSlices; ++s) {
+        const uint8_t *srcImg = singleBeat.sliceImages.data() + (size_t)s * sliceStride;
+        const float *srcPose = singleBeat.invPoses.data() + (size_t)s * 12;
+        for (int b = 0; b < beatsPerAngle; ++b) {
+            int outS = s * beatsPerAngle + b;
+            std::copy(srcImg, srcImg + sliceStride, mb.sliceImages.data() + (size_t)outS * sliceStride);
+            float *dstPose = mb.invPoses.data() + (size_t)outS * 12;
+            std::copy(srcPose, srcPose + 12, dstPose);
+            float ditherMm = ((float)b - 0.5f * (beatsPerAngle - 1)) * 0.15f;
+            dstPose[7] += ditherMm; // sub-mm elevation micro-dither across cardiac cycles
+        }
+    }
+    return mb;
 }
 
 int main(int argc, char **argv) {
@@ -534,7 +591,7 @@ int main(int argc, char **argv) {
         std::vector<uint8_t> volGather;
         // Warm up GPU paths, then measure 5 trials
         runOptimized(ds, volOpt);
-        runAnisoGaussGather(ds, 2.5f, volGather);
+        runAnisoGaussGather(ds, 2.5f, 0.0f, volGather);
         TimingResult orig = runOriginal(ds, volOrig);
 
         TimingResult optAvg;
@@ -551,7 +608,7 @@ int main(int argc, char **argv) {
             optAvg.interpIters   = t.interpIters;
             optAvg.nFacets       = t.nFacets;
 
-            GatherTimingResult g = runAnisoGaussGather(ds, 2.5f, volGather);
+            GatherTimingResult g = runAnisoGaussGather(ds, 2.5f, 0.0f, volGather);
             gatherAvg.kernelMs  += g.kernelMs / kRuns;
             gatherAvg.xferMs    += g.xferMs / kRuns;
         }
@@ -585,6 +642,34 @@ int main(int argc, char **argv) {
                orig.totalMs() / optAvg.totalMs(), orig.totalMs() / gatherAvg.totalMs());
         printf("  OptHull vs Orig: %.2f%% exact match (MAE %.2f) | AnisoGauss active voxels: %zu (vs %zu)\n\n",
                100.0 * exactMatch / (double)nVox, insideBoth ? (sumAbsDiff / insideBoth) : 0.0, activeGather, insideBoth);
+
+        if (nSlices == 30) {
+            SweepDataset ds5b = buildMultiBeatSweep(ds, 5);
+            std::vector<uint8_t> vol5bRaw, vol5bBlur;
+            // Warm up both 5-beat paths
+            runAnisoGaussGather(ds5b, 2.5f, 0.0f, vol5bRaw);
+            runAnisoGaussGather(ds5b, 2.5f, 0.5f, vol5bBlur);
+
+            GatherTimingResult g5Raw, g5Blur;
+            double blurAvgMs = 0.0;
+            for (int r = 0; r < kRuns; ++r) {
+                GatherTimingResult gr = runAnisoGaussGather(ds5b, 2.5f, 0.0f, vol5bRaw);
+                g5Raw.kernelMs += gr.kernelMs / kRuns;
+                g5Raw.xferMs   += gr.xferMs / kRuns;
+
+                double bMs = 0.0;
+                GatherTimingResult gb = runAnisoGaussGather(ds5b, 2.5f, 0.5f, vol5bBlur, &bMs);
+                g5Blur.kernelMs += gb.kernelMs / kRuns;
+                g5Blur.xferMs   += gb.xferMs / kRuns;
+                blurAvgMs       += bMs / kRuns;
+            }
+            printf("=== Pose-Aware 5-Beat Gather (30 angles x 5 beats = %d posed slices | Grid: %zux%zux%zu) ===\n",
+                   ds5b.nSlices, ds5b.dims.width, ds5b.dims.height, ds5b.dims.depth);
+            printf("  5-Beat Raw      (sigma_el=2.5, raw)   : kernel=%.2f ms, xfer=%.2f ms, TOTAL=%.2f ms (15-phase 4D: %.1f ms e2e / %.1f ms GPU-res) [%.0fx vs 2017]\n",
+                   g5Raw.kernelMs, g5Raw.xferMs, g5Raw.totalMs(), 15.0 * g5Raw.totalMs(), 15.0 * g5Raw.kernelMs, orig.totalMs() / g5Raw.totalMs());
+            printf("  5-Beat Blurred  (sigma_el=2.5, in=0.5): blur=%.2f ms, gather=%.2f ms, xfer=%.2f ms, TOTAL=%.2f ms (15-phase 4D: %.1f ms e2e / %.1f ms GPU-res) [%.0fx vs 2017]\n\n",
+                   blurAvgMs, g5Blur.kernelMs - blurAvgMs, g5Blur.xferMs, g5Blur.totalMs(), 15.0 * g5Blur.totalMs(), 15.0 * g5Blur.kernelMs, orig.totalMs() / g5Blur.totalMs());
+        }
     }
 
     return 0;

@@ -435,3 +435,118 @@ cudaError_t reconstructAnisoGaussGather(
         gridMin, voxStep, gridDims, dev_outVol);
     return cudaGetLastError();
 }
+
+// Separable normalized masked 2D Gaussian pre-filter across batched ultrasound ROI slices.
+// Pass 1 (horizontal): blurs (img * mask) and mask weights independently into float buffers.
+__global__ void maskedBlurHoriz_kernel(
+    const unsigned char *__restrict__ dev_inSlices,
+    const unsigned char *__restrict__ dev_mask,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const int radius,
+    const float invTwoSigma2,
+    float *__restrict__ dev_tmpNum,
+    float *__restrict__ dev_tmpDen)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    int s = blockIdx.z;
+    if (c >= roiW || r >= roiH || s >= nSlices) { return; }
+
+    size_t sliceStride = (size_t)roiW * (size_t)roiH;
+    const unsigned char *img = dev_inSlices + (size_t)s * sliceStride;
+    size_t outIdx = (size_t)s * sliceStride + (size_t)r * (size_t)roiW + (size_t)c;
+
+    float sumN = 0.0f;
+    float sumD = 0.0f;
+    int rowBase = r * roiW;
+    for (int dc = -radius; dc <= radius; ++dc) {
+        int cc = c + dc;
+        if (cc < 0) { cc = 0; }
+        if (cc >= roiW) { cc = roiW - 1; }
+        float m = (dev_mask[rowBase + cc] != 0) ? 1.0f : 0.0f;
+        float w = __expf(-(float)(dc * dc) * invTwoSigma2);
+        sumN += w * m * (float)img[rowBase + cc];
+        sumD += w * m;
+    }
+    dev_tmpNum[outIdx] = sumN;
+    dev_tmpDen[outIdx] = sumD;
+}
+
+// Pass 2 (vertical): completes normalized masked 2D Gaussian blur and writes uint8 ROI slices.
+__global__ void maskedBlurVert_kernel(
+    const float *__restrict__ dev_tmpNum,
+    const float *__restrict__ dev_tmpDen,
+    const unsigned char *__restrict__ dev_mask,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const int radius,
+    const float invTwoSigma2,
+    unsigned char *__restrict__ dev_outSlices)
+{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    int s = blockIdx.z;
+    if (c >= roiW || r >= roiH || s >= nSlices) { return; }
+
+    size_t sliceStride = (size_t)roiW * (size_t)roiH;
+    size_t outIdx = (size_t)s * sliceStride + (size_t)r * (size_t)roiW + (size_t)c;
+    if (dev_mask[r * roiW + c] == 0) {
+        dev_outSlices[outIdx] = 0;
+        return;
+    }
+
+    const float *numSlice = dev_tmpNum + (size_t)s * sliceStride;
+    const float *denSlice = dev_tmpDen + (size_t)s * sliceStride;
+    float sumN = 0.0f;
+    float sumD = 0.0f;
+    for (int dr = -radius; dr <= radius; ++dr) {
+        int rr = r + dr;
+        if (rr < 0) { rr = 0; }
+        if (rr >= roiH) { rr = roiH - 1; }
+        float w = __expf(-(float)(dr * dr) * invTwoSigma2);
+        size_t idx = (size_t)rr * (size_t)roiW + (size_t)c;
+        sumN += w * numSlice[idx];
+        sumD += w * denSlice[idx];
+    }
+
+    float out = (sumD > 1e-6f) ? (sumN / sumD) : 0.0f;
+    if (out < 0.0f) { out = 0.0f; }
+    if (out > 255.0f) { out = 255.0f; }
+    dev_outSlices[outIdx] = (unsigned char)(out + 0.5f);
+}
+
+extern "C"
+cudaError_t maskedBlurSlices2D(
+    const unsigned char *dev_inSlices,
+    const unsigned char *dev_mask,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const float pixSize,
+    const float sigmaInMm,
+    float *dev_tmpNum,
+    float *dev_tmpDen,
+    unsigned char *dev_outSlices)
+{
+    if (sigmaInMm <= 0.0f) {
+        return cudaMemcpy(dev_outSlices, dev_inSlices, (size_t)nSlices * (size_t)roiW * (size_t)roiH, cudaMemcpyDeviceToDevice);
+    }
+    float sigmaPx = sigmaInMm / pixSize;
+    int radius = (int)ceilf(3.0f * sigmaPx);
+    if (radius < 1) { radius = 1; }
+    float invTwoSigma2 = 0.5f / (sigmaPx * sigmaPx);
+
+    dim3 block(16, 16, 1);
+    dim3 grid((roiW + block.x - 1) / block.x, (roiH + block.y - 1) / block.y, nSlices);
+    maskedBlurHoriz_kernel<<<grid, block>>>(
+        dev_inSlices, dev_mask, nSlices, roiW, roiH, radius, invTwoSigma2, dev_tmpNum, dev_tmpDen);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { return err; }
+
+    maskedBlurVert_kernel<<<grid, block>>>(
+        dev_tmpNum, dev_tmpDen, dev_mask, nSlices, roiW, roiH, radius, invTwoSigma2, dev_outSlices);
+    return cudaGetLastError();
+}
