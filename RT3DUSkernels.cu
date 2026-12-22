@@ -302,3 +302,136 @@ cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag)
     checkNegOnes_kernel<<<gridSize, blockSize>>>(dev_volume, gridDims, flag);
     return cudaGetLastError();
 }
+
+// Single-pass beam-aligned elevation-Gaussian gather kernel.
+// Projects each 3D output voxel into each slice's local transducer frame,
+// bilinearly samples masked 2D ultrasound pixels, and accumulates an
+// elevation-Gaussian weighted average bounded by bracketing slices.
+__global__ void anisoGaussGather_kernel(
+    const unsigned char *__restrict__ dev_slices,
+    const unsigned char *__restrict__ dev_mask,
+    const float *__restrict__ dev_invPoses,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const float invPixSize,
+    const float halfW,
+    const float invTwoSigma2,
+    const float maxElevDist,
+    const float3 gridMin,
+    const float3 voxStep,
+    const cudaExtent gridDims,
+    unsigned char *__restrict__ dev_outVol)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int width = (int)gridDims.width;
+    int height = (int)gridDims.height;
+    int depth = (int)gridDims.depth;
+    int nVoxels = width * height * depth;
+    if (idx >= nVoxels) { return; }
+
+    int wh = width * height;
+    int iz = idx / wh;
+    int rem = idx - iz * wh;
+    int iy = rem / width;
+    int ix = rem - iy * width;
+
+    float wx = gridMin.x + (float)ix * voxStep.x;
+    float wy = gridMin.y + (float)iy * voxStep.y;
+    float wz = gridMin.z + (float)iz * voxStep.z;
+
+    float sumVal = 0.0f;
+    float sumW = 0.0f;
+    bool hasPos = false;
+    bool hasNeg = false;
+    const size_t sliceStride = (size_t)roiW * (size_t)roiH;
+
+    for (int s = 0; s < nSlices; ++s) {
+        const float *m = dev_invPoses + s * 12;
+        float ly = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+        float absLy = fabsf(ly);
+        if (absLy > maxElevDist) { continue; }
+
+        float lx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
+        float lz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+
+        float rf = lx * invPixSize;
+        float cf = (halfW - lz) * invPixSize;
+        int ri = (int)floorf(rf + 0.5f);
+        int ci = (int)floorf(cf + 0.5f);
+        if (ri < 0 || ri >= roiH || ci < 0 || ci >= roiW) { continue; }
+        if (dev_mask[ri * roiW + ci] == 0) { continue; }
+
+        if (ly >= -0.6f) { hasPos = true; }
+        if (ly <=  0.6f) { hasNeg = true; }
+
+        int r0 = (int)floorf(rf);
+        int c0 = (int)floorf(cf);
+        float dr = rf - (float)r0;
+        float dc = cf - (float)c0;
+        int r1 = (r0 + 1 < roiH) ? (r0 + 1) : (roiH - 1);
+        int c1 = (c0 + 1 < roiW) ? (c0 + 1) : (roiW - 1);
+        if (r0 < 0) { r0 = 0; dr = 0.0f; }
+        if (c0 < 0) { c0 = 0; dc = 0.0f; }
+        if (r0 >= roiH) { r0 = roiH - 1; dr = 0.0f; }
+        if (c0 >= roiW) { c0 = roiW - 1; dc = 0.0f; }
+
+        const unsigned char *img = dev_slices + (size_t)s * sliceStride;
+        float v00 = (float)img[r0 * roiW + c0];
+        float v01 = (float)img[r0 * roiW + c1];
+        float v10 = (float)img[r1 * roiW + c0];
+        float v11 = (float)img[r1 * roiW + c1];
+        float val = (v00 * (1.0f - dc) + v01 * dc) * (1.0f - dr)
+                  + (v10 * (1.0f - dc) + v11 * dc) * dr;
+
+        float w = __expf(-ly * ly * invTwoSigma2);
+        sumVal += w * val;
+        sumW += w;
+    }
+
+    if (hasPos && hasNeg && sumW > 1e-6f) {
+        float out = sumVal / sumW;
+        if (out < 0.0f) { out = 0.0f; }
+        if (out > 255.0f) { out = 255.0f; }
+        dev_outVol[idx] = (unsigned char)(out + 0.5f);
+    } else {
+        dev_outVol[idx] = 0;
+    }
+}
+
+extern "C"
+cudaError_t reconstructAnisoGaussGather(
+    const unsigned char *dev_slices,
+    const unsigned char *dev_mask,
+    const float *dev_invPoses,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const float pixSize,
+    const float sigmaElMm,
+    const float3 gridMin,
+    const float3 gridMax,
+    const cudaExtent gridDims,
+    unsigned char *dev_outVol)
+{
+    int nVoxels = (int)(gridDims.width * gridDims.height * gridDims.depth);
+    int blockSize = 256;
+    int minGridSize = 0;
+    cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, anisoGaussGather_kernel, 0, nVoxels);
+    int gridSize = (nVoxels + blockSize - 1) / blockSize;
+
+    float invPixSize = 1.0f / pixSize;
+    float halfW = (roiW * 0.5f) * pixSize;
+    float invTwoSigma2 = 0.5f / (sigmaElMm * sigmaElMm);
+    float maxElevDist = 3.5f * sigmaElMm;
+    float3 voxStep = make_float3(
+        (gridMax.x - gridMin.x) / (float)gridDims.width,
+        (gridMax.y - gridMin.y) / (float)gridDims.height,
+        (gridMax.z - gridMin.z) / (float)gridDims.depth);
+
+    anisoGaussGather_kernel<<<gridSize, blockSize>>>(
+        dev_slices, dev_mask, dev_invPoses, nSlices,
+        roiW, roiH, invPixSize, halfW, invTwoSigma2, maxElevDist,
+        gridMin, voxStep, gridDims, dev_outVol);
+    return cudaGetLastError();
+}

@@ -31,6 +31,7 @@ cudaError_t addObsToVolume(const int4 *dev_pointIdx, int *dev_volume, const int 
 cudaError_t fillConvHullGPU(int *dev_volume, const float4 *dev_hullPlanes, const int nFacets, const float tol, const cudaExtent gridDims);
 cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations);
 cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag);
+cudaError_t reconstructAnisoGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
 }
 
 // Original in-place interpolate kernel (faithful reproduction of 2017 baseline, without stdout spam)
@@ -165,19 +166,38 @@ struct TimingResult {
 struct SweepDataset {
     std::vector<float4> obs;
     std::vector<float3> hullSeeds;
+    std::vector<uint8_t> sliceImages;
+    std::vector<uint8_t> maskData;
+    std::vector<float> invPoses;
+    int nSlices = 0;
+    int roiW = 0, roiH = 0;
+    float pixSize = 0.0f;
     float3 bbMin, bbMax, res;
     cudaExtent dims;
+};
+
+struct GatherTimingResult {
+    double kernelMs = 0.0;
+    double xferMs = 0.0;
+    double totalMs() const { return kernelMs + xferMs; }
 };
 
 static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float angleStepDeg) {
     SweepDataset ds;
     ds.res = make_float3(1.0f, 1.0f, 1.0f);
+    ds.nSlices = nSlices;
+    ds.roiW = mask.roiW;
+    ds.roiH = mask.roiH;
+    ds.maskData = mask.data;
     const double usPlaneLength = 76.6 - 3.9; // matches Volume3D.cpp L101
     const double pixSize = usPlaneLength / (double)mask.roiH;
+    ds.pixSize = (float)pixSize;
     const double halfW = (mask.roiW / 2.0) * pixSize;
 
     ds.obs.reserve((size_t)nSlices * mask.activePixels);
     ds.hullSeeds.reserve((size_t)nSlices * mask.hull2D.size());
+    ds.sliceImages.assign((size_t)nSlices * (size_t)mask.roiW * (size_t)mask.roiH, 0);
+    ds.invPoses.resize((size_t)nSlices * 12, 0.0f);
     ds.bbMin = make_float3(1e9f, 1e9f, 1e9f);
     ds.bbMax = make_float3(-1e9f, -1e9f, -1e9f);
 
@@ -185,6 +205,13 @@ static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float
     for (int s = 0; s < nSlices; ++s) {
         double theta = (s - (nSlices - 1) * 0.5) * angleStepDeg * pi / 180.0;
         double ct = cos(theta), st = sin(theta);
+
+        // Inverse of rotation by theta around world z:
+        // local x =  ct*wx + st*wy, local y = -st*wx + ct*wy, local z = wz
+        float *m = ds.invPoses.data() + s * 12;
+        m[0] = (float)ct;  m[1] = (float)st;  m[2] = 0.0f; m[3] = 0.0f;
+        m[4] = (float)-st; m[5] = (float)ct;  m[6] = 0.0f; m[7] = 0.0f;
+        m[8] = 0.0f;       m[9] = 0.0f;       m[10] = 1.0f; m[11] = 0.0f;
 
         auto xform = [&](int col, int row) -> float3 {
             // Matches T_CT_IMG in Volume3D.cpp rotated around catheter roll axis (z)
@@ -196,6 +223,7 @@ static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float
             return make_float3((float)x, (float)y, (float)z);
         };
 
+        uint8_t *imgOut = ds.sliceImages.data() + (size_t)s * (size_t)mask.roiW * (size_t)mask.roiH;
         for (int r = 0; r < mask.roiH; ++r) {
             for (int c = 0; c < mask.roiW; ++c) {
                 if (mask.data[(size_t)r * mask.roiW + c]) {
@@ -203,6 +231,7 @@ static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float
                     // Synthetic anatomical ring/valve intensity pattern
                     float dist = sqrtf((p.x - 42.0f) * (p.x - 42.0f) + p.y * p.y + p.z * p.z);
                     float intensity = (fabsf(dist - 18.0f) < 4.0f) ? 200.0f : 40.0f;
+                    imgOut[(size_t)r * mask.roiW + c] = (uint8_t)intensity;
                     ds.obs.push_back(make_float4(p.x, p.y, p.z, intensity));
                     ds.bbMin.x = std::min(ds.bbMin.x, p.x); ds.bbMax.x = std::max(ds.bbMax.x, p.x);
                     ds.bbMin.y = std::min(ds.bbMin.y, p.y); ds.bbMax.y = std::max(ds.bbMax.y, p.y);
@@ -445,6 +474,43 @@ static TimingResult runOptimized(const SweepDataset &ds, std::vector<int> &outVo
     return tr;
 }
 
+static GatherTimingResult runAnisoGaussGather(const SweepDataset &ds, float sigmaElMm, std::vector<uint8_t> &outVol) {
+    GatherTimingResult tr;
+    const size_t nVoxels = ds.dims.width * ds.dims.height * ds.dims.depth;
+    uint8_t *d_slices = nullptr, *d_mask = nullptr, *d_out = nullptr;
+    float *d_invPoses = nullptr;
+
+    cudaMalloc(&d_slices, ds.sliceImages.size());
+    cudaMalloc(&d_mask, ds.maskData.size());
+    cudaMalloc(&d_invPoses, ds.invPoses.size() * sizeof(float));
+    cudaMalloc(&d_out, nVoxels);
+    cudaMemcpy(d_mask, ds.maskData.data(), ds.maskData.size(), cudaMemcpyHostToDevice);
+
+    auto t0 = Clock::now();
+    cudaMemcpy(d_slices, ds.sliceImages.data(), ds.sliceImages.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_invPoses, ds.invPoses.data(), ds.invPoses.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+    double h2d = elapsedMs(t0, Clock::now());
+
+    t0 = Clock::now();
+    reconstructAnisoGaussGather(
+        d_slices, d_mask, d_invPoses, ds.nSlices,
+        ds.roiW, ds.roiH, ds.pixSize, sigmaElMm,
+        ds.bbMin, ds.bbMax, ds.dims, d_out);
+    cudaDeviceSynchronize();
+    tr.kernelMs = elapsedMs(t0, Clock::now());
+
+    t0 = Clock::now();
+    outVol.resize(nVoxels);
+    cudaMemcpy(outVol.data(), d_out, nVoxels, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+    double d2h = elapsedMs(t0, Clock::now());
+    tr.xferMs = h2d + d2h;
+
+    cudaFree(d_slices); cudaFree(d_mask); cudaFree(d_invPoses); cudaFree(d_out);
+    return tr;
+}
+
 int main(int argc, char **argv) {
     std::string maskPath = (argc > 1) ? argv[1] : "Sequoia_StarTech_Size 1 (largest)80mm partial.bin";
     MaskData mask;
@@ -465,11 +531,14 @@ int main(int argc, char **argv) {
         SweepDataset ds = buildSyntheticSweep(mask, nSlices, 2.0f);
 
         std::vector<int> volOrig, volOpt;
-        // Run once for warmup on optimized, then measure 5 trials
+        std::vector<uint8_t> volGather;
+        // Warm up GPU paths, then measure 5 trials
         runOptimized(ds, volOpt);
+        runAnisoGaussGather(ds, 2.5f, volGather);
         TimingResult orig = runOriginal(ds, volOrig);
 
         TimingResult optAvg;
+        GatherTimingResult gatherAvg;
         const int kRuns = 5;
         for (int r = 0; r < kRuns; ++r) {
             TimingResult t = runOptimized(ds, volOpt);
@@ -481,11 +550,15 @@ int main(int argc, char **argv) {
             optAvg.xferMs       += t.xferMs / kRuns;
             optAvg.interpIters   = t.interpIters;
             optAvg.nFacets       = t.nFacets;
+
+            GatherTimingResult g = runAnisoGaussGather(ds, 2.5f, volGather);
+            gatherAvg.kernelMs  += g.kernelMs / kRuns;
+            gatherAvg.xferMs    += g.xferMs / kRuns;
         }
 
         // Compare reconstructed volumes
         size_t nVox = volOrig.size();
-        size_t insideBoth = 0, exactMatch = 0;
+        size_t insideBoth = 0, exactMatch = 0, activeGather = 0;
         double sumAbsDiff = 0.0;
         for (size_t i = 0; i < nVox; ++i) {
             int a = (volOrig[i] < 0) ? 0 : volOrig[i];
@@ -495,20 +568,23 @@ int main(int argc, char **argv) {
                 insideBoth++;
                 sumAbsDiff += std::abs(a - b);
             }
+            if (volGather[i] > 0) activeGather++;
         }
 
         printf("=== %d slices | Input: %zu pixels | Grid: %zux%zux%zu ===\n",
                nSlices, ds.obs.size(), ds.dims.width, ds.dims.height, ds.dims.depth);
-        printf("  %-24s %12s %12s\n", "Stage", "Original (ms)", "Optimized (ms)");
-        printf("  %-24s %12.2f %12.2f\n", "Discretize (GPU)", orig.discretizeMs, optAvg.discretizeMs);
-        printf("  %-24s %12.2f %12.2f\n", "Grid Data (GPU)", orig.gridMs, optAvg.gridMs);
-        printf("  %-24s %12.2f %12.2f  (facets: %d -> %d)\n", "Convex Hull QHull (CPU)", orig.qhullCpuMs, optAvg.qhullCpuMs, orig.nFacets, optAvg.nFacets);
-        printf("  %-24s %12.2f %12.2f\n", "Convex Hull Mask", orig.fillHullMs, optAvg.fillHullMs);
-        printf("  %-24s %12.2f %12.2f  (iters: %d -> %d)\n", "Interpolate (GPU)", orig.interpMs, optAvg.interpMs, orig.interpIters, optAvg.interpIters);
-        printf("  %-24s %12.2f %12.2f\n", "Transfer (x2)", orig.xferMs, optAvg.xferMs);
-        printf("  %-24s %12.2f %12.2f  (%.1fx speedup)\n", "TOTAL", orig.totalMs(), optAvg.totalMs(), orig.totalMs() / optAvg.totalMs());
-        printf("  Agreement: %.2f%% exact voxel match | MAE on active voxels: %.2f / 255\n\n",
-               100.0 * exactMatch / (double)nVox, insideBoth ? (sumAbsDiff / insideBoth) : 0.0);
+        printf("  %-24s %12s %12s %14s\n", "Stage", "Original(ms)", "OptHull(ms)", "AnisoGauss(ms)");
+        printf("  %-24s %12.2f %12.2f %14s\n", "Discretize (GPU)", orig.discretizeMs, optAvg.discretizeMs, "-");
+        printf("  %-24s %12.2f %12.2f %14s\n", "Grid Data (GPU)", orig.gridMs, optAvg.gridMs, "-");
+        printf("  %-24s %12.2f %12.2f %14s  (facets: %d -> %d)\n", "Convex Hull QHull (CPU)", orig.qhullCpuMs, optAvg.qhullCpuMs, "-", orig.nFacets, optAvg.nFacets);
+        printf("  %-24s %12.2f %12.2f %14s\n", "Convex Hull Mask", orig.fillHullMs, optAvg.fillHullMs, "-");
+        printf("  %-24s %12.2f %12.2f %14.2f  (iters: %d -> %d -> 1)\n", "Interpolate / Gather", orig.interpMs, optAvg.interpMs, gatherAvg.kernelMs, orig.interpIters, optAvg.interpIters);
+        printf("  %-24s %12.2f %12.2f %14.2f\n", "Transfer (x2)", orig.xferMs, optAvg.xferMs, gatherAvg.xferMs);
+        printf("  %-24s %12.2f %12.2f %14.2f  (%.0fx / %.0fx speedup)\n",
+               "TOTAL", orig.totalMs(), optAvg.totalMs(), gatherAvg.totalMs(),
+               orig.totalMs() / optAvg.totalMs(), orig.totalMs() / gatherAvg.totalMs());
+        printf("  OptHull vs Orig: %.2f%% exact match (MAE %.2f) | AnisoGauss active voxels: %zu (vs %zu)\n\n",
+               100.0 * exactMatch / (double)nVox, insideBoth ? (sumAbsDiff / insideBoth) : 0.0, activeGather, insideBoth);
     }
 
     return 0;
