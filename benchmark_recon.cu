@@ -32,6 +32,7 @@ cudaError_t fillConvHullGPU(int *dev_volume, const float4 *dev_hullPlanes, const
 cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations);
 cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag);
 cudaError_t reconstructAnisoGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
+cudaError_t reconstructSpatiotemporalGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const float *dev_sliceWeights, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
 cudaError_t maskedBlurSlices2D(const unsigned char *dev_inSlices, const unsigned char *dev_mask, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaInMm, float *dev_tmpNum, float *dev_tmpDen, unsigned char *dev_outSlices);
 }
 
@@ -183,9 +184,15 @@ struct GatherTimingResult {
     double totalMs() const { return kernelMs + xferMs; }
 };
 
-static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float angleStepDeg) {
+static SweepDataset buildSyntheticSweep(
+    const MaskData &mask,
+    int nSlices,
+    float angleStepDeg,
+    float voxResMm = 1.0f,
+    bool padPow2 = true)
+{
     SweepDataset ds;
-    ds.res = make_float3(1.0f, 1.0f, 1.0f);
+    ds.res = make_float3(voxResMm, voxResMm, voxResMm);
     ds.nSlices = nSlices;
     ds.roiW = mask.roiW;
     ds.roiH = mask.roiH;
@@ -245,9 +252,15 @@ static SweepDataset buildSyntheticSweep(const MaskData &mask, int nSlices, float
         }
     }
 
-    ds.dims.width  = nextPow2((ds.bbMax.x - ds.bbMin.x) / ds.res.x + 1.0f);
-    ds.dims.height = nextPow2((ds.bbMax.y - ds.bbMin.y) / ds.res.y + 1.0f);
-    ds.dims.depth  = nextPow2((ds.bbMax.z - ds.bbMin.z) / ds.res.z + 1.0f);
+    if (padPow2) {
+        ds.dims.width  = nextPow2((ds.bbMax.x - ds.bbMin.x) / ds.res.x + 1.0f);
+        ds.dims.height = nextPow2((ds.bbMax.y - ds.bbMin.y) / ds.res.y + 1.0f);
+        ds.dims.depth  = nextPow2((ds.bbMax.z - ds.bbMin.z) / ds.res.z + 1.0f);
+    } else {
+        ds.dims.width  = (size_t)ceilf((ds.bbMax.x - ds.bbMin.x) / ds.res.x) + 2;
+        ds.dims.height = (size_t)ceilf((ds.bbMax.y - ds.bbMin.y) / ds.res.y) + 2;
+        ds.dims.depth  = (size_t)ceilf((ds.bbMax.z - ds.bbMin.z) / ds.res.z) + 2;
+    }
 
     // Center bounding box on power-of-two grid (matches Volume3D::calculateGPUparams)
     float mx = 0.5f * (ds.bbMax.x + ds.bbMin.x);
@@ -480,18 +493,22 @@ static GatherTimingResult runAnisoGaussGather(
     float sigmaElMm,
     float sigmaInMm,
     std::vector<uint8_t> &outVol,
-    double *outBlurMs = nullptr)
+    double *outBlurMs = nullptr,
+    const std::vector<float> *sliceWeights = nullptr)
 {
     GatherTimingResult tr;
     const size_t nVoxels = ds.dims.width * ds.dims.height * ds.dims.depth;
     const size_t nSliceBytes = ds.sliceImages.size();
     uint8_t *d_slices = nullptr, *d_blurred = nullptr, *d_mask = nullptr, *d_out = nullptr;
-    float *d_invPoses = nullptr, *d_tmpNum = nullptr, *d_tmpDen = nullptr;
+    float *d_invPoses = nullptr, *d_tmpNum = nullptr, *d_tmpDen = nullptr, *d_weights = nullptr;
 
     cudaMalloc(&d_slices, nSliceBytes);
     cudaMalloc(&d_mask, ds.maskData.size());
     cudaMalloc(&d_invPoses, ds.invPoses.size() * sizeof(float));
     cudaMalloc(&d_out, nVoxels);
+    if (sliceWeights != nullptr) {
+        cudaMalloc(&d_weights, sliceWeights->size() * sizeof(float));
+    }
     if (sigmaInMm > 0.0f) {
         cudaMalloc(&d_blurred, nSliceBytes);
         cudaMalloc(&d_tmpNum, nSliceBytes * sizeof(float));
@@ -502,6 +519,9 @@ static GatherTimingResult runAnisoGaussGather(
     auto t0 = Clock::now();
     cudaMemcpy(d_slices, ds.sliceImages.data(), nSliceBytes, cudaMemcpyHostToDevice);
     cudaMemcpy(d_invPoses, ds.invPoses.data(), ds.invPoses.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (d_weights) {
+        cudaMemcpy(d_weights, sliceWeights->data(), sliceWeights->size() * sizeof(float), cudaMemcpyHostToDevice);
+    }
     cudaDeviceSynchronize();
     double h2d = elapsedMs(t0, Clock::now());
 
@@ -517,8 +537,8 @@ static GatherTimingResult runAnisoGaussGather(
     if (outBlurMs) { *outBlurMs = blurMs; }
 
     t0 = Clock::now();
-    reconstructAnisoGaussGather(
-        d_srcSlices, d_mask, d_invPoses, ds.nSlices,
+    reconstructSpatiotemporalGaussGather(
+        d_srcSlices, d_mask, d_invPoses, d_weights, ds.nSlices,
         ds.roiW, ds.roiH, ds.pixSize, sigmaElMm,
         ds.bbMin, ds.bbMax, ds.dims, d_out);
     cudaDeviceSynchronize();
@@ -532,6 +552,7 @@ static GatherTimingResult runAnisoGaussGather(
     tr.xferMs = h2d + d2h;
 
     cudaFree(d_slices); cudaFree(d_mask); cudaFree(d_invPoses); cudaFree(d_out);
+    if (d_weights) { cudaFree(d_weights); }
     if (d_blurred) { cudaFree(d_blurred); cudaFree(d_tmpNum); cudaFree(d_tmpDen); }
     return tr;
 }
@@ -669,6 +690,58 @@ int main(int argc, char **argv) {
                    g5Raw.kernelMs, g5Raw.xferMs, g5Raw.totalMs(), 15.0 * g5Raw.totalMs(), 15.0 * g5Raw.kernelMs, orig.totalMs() / g5Raw.totalMs());
             printf("  5-Beat Blurred  (sigma_el=2.5, in=0.5): blur=%.2f ms, gather=%.2f ms, xfer=%.2f ms, TOTAL=%.2f ms (15-phase 4D: %.1f ms e2e / %.1f ms GPU-res) [%.0fx vs 2017]\n\n",
                    blurAvgMs, g5Blur.kernelMs - blurAvgMs, g5Blur.xferMs, g5Blur.totalMs(), 15.0 * g5Blur.totalMs(), 15.0 * g5Blur.kernelMs, orig.totalMs() / g5Blur.totalMs());
+        }
+    }
+
+    // High-resolution 0.5 mm 50-angle (100 deg) 4D spatiotemporal phase-weighted gather benchmark
+    // Matches the 50-slice multi-beat acquisition (~200-250 posed slices/bin, sigma_el=1.5 mm, sigma_t=6.5 ms)
+    const int kRunsHiRes = 5;
+    const float sigmaElHi = 1.5f;
+    const float sigmaTMsec = 6.5f;
+    for (int padMode = 0; padMode < 2; ++padMode) {
+        bool padPow2 = (padMode == 1);
+        SweepDataset ds50 = buildSyntheticSweep(mask, 50, 2.0f, 0.5f, padPow2);
+        // 50 angles x 4 beats = 200 posed slices (matching 201 slices/bin in vivo) and x 5 beats = 250 posed slices
+        const int beatCounts[2] = {4, 5};
+        for (int bi = 0; bi < 2; ++bi) {
+            int nBeats = beatCounts[bi];
+            SweepDataset dsMB = buildMultiBeatSweep(ds50, nBeats);
+
+            // Realistic asynchronous 30 Hz cardiac phase offsets stratified over [-16.67, +16.67] ms
+            std::vector<float> sliceWeights((size_t)dsMB.nSlices, 1.0f);
+            int activeWeightSlices = 0;
+            for (int s = 0; s < dsMB.nSlices; ++s) {
+                int b = s % nBeats;
+                float frac = (nBeats > 1) ? ((float)b / (float)(nBeats - 1) - 0.5f) : 0.0f;
+                float dtMs = frac * 33.333f;
+                float wt = expf(-0.5f * (dtMs * dtMs) / (sigmaTMsec * sigmaTMsec));
+                sliceWeights[(size_t)s] = wt;
+                if (wt >= 0.02f) { activeWeightSlices++; }
+            }
+
+            std::vector<uint8_t> volHi;
+            runAnisoGaussGather(dsMB, sigmaElHi, 0.0f, volHi, nullptr, &sliceWeights); // warmup
+
+            GatherTimingResult avg;
+            for (int r = 0; r < kRunsHiRes; ++r) {
+                GatherTimingResult g = runAnisoGaussGather(dsMB, sigmaElHi, 0.0f, volHi, nullptr, &sliceWeights);
+                avg.kernelMs += g.kernelMs / kRunsHiRes;
+                avg.xferMs   += g.xferMs / kRunsHiRes;
+            }
+            size_t nVox = dsMB.dims.width * dsMB.dims.height * dsMB.dims.depth;
+            size_t activeVox = 0;
+            for (uint8_t v : volHi) { if (v > 0) { activeVox++; } }
+            double vram30MB = (double)(30ULL * nVox) / (1024.0 * 1024.0);
+
+            printf("=== 0.5 mm 4D Spatiotemporal Gather (%s | 50 angles x %d beats = %d slices, %d active | Grid: %zux%zux%zu = %.2fM vox) ===\n",
+                   padPow2 ? "PoT" : "Tight", nBeats, dsMB.nSlices, activeWeightSlices,
+                   dsMB.dims.width, dsMB.dims.height, dsMB.dims.depth, (double)nVox / 1e6);
+            printf("  Single phase  (sigma_el=%.1f mm, sigma_t=%.1f ms): kernel=%.2f ms, xfer=%.2f ms, TOTAL=%.2f ms (active vox: %zu)\n",
+                   sigmaElHi, sigmaTMsec, avg.kernelMs, avg.xferMs, avg.totalMs(), activeVox);
+            printf("  15-bin (25 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e\n",
+                   15.0 * avg.kernelMs, 1000.0 / (15.0 * avg.kernelMs), 15.0 * avg.totalMs());
+            printf("  30-bin (50 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e | 30-bin VRAM: %.1f MB\n\n",
+                   30.0 * avg.kernelMs, 1000.0 / (30.0 * avg.kernelMs), 30.0 * avg.totalMs(), vram30MB);
         }
     }
 

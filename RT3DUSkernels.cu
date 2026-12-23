@@ -311,6 +311,7 @@ __global__ void anisoGaussGather_kernel(
     const unsigned char *__restrict__ dev_slices,
     const unsigned char *__restrict__ dev_mask,
     const float *__restrict__ dev_invPoses,
+    const float *__restrict__ dev_sliceWeights,
     const int nSlices,
     const int roiW,
     const int roiH,
@@ -347,6 +348,9 @@ __global__ void anisoGaussGather_kernel(
     const size_t sliceStride = (size_t)roiW * (size_t)roiH;
 
     for (int s = 0; s < nSlices; ++s) {
+        float wt = (dev_sliceWeights != nullptr) ? dev_sliceWeights[s] : 1.0f;
+        if (wt < 0.02f) { continue; }
+
         const float *m = dev_invPoses + s * 12;
         float ly = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
         float absLy = fabsf(ly);
@@ -384,7 +388,7 @@ __global__ void anisoGaussGather_kernel(
         float val = (v00 * (1.0f - dc) + v01 * dc) * (1.0f - dr)
                   + (v10 * (1.0f - dc) + v11 * dc) * dr;
 
-        float w = __expf(-ly * ly * invTwoSigma2);
+        float w = __expf(-ly * ly * invTwoSigma2) * wt;
         sumVal += w * val;
         sumW += w;
     }
@@ -400,10 +404,11 @@ __global__ void anisoGaussGather_kernel(
 }
 
 extern "C"
-cudaError_t reconstructAnisoGaussGather(
+cudaError_t reconstructSpatiotemporalGaussGather(
     const unsigned char *dev_slices,
     const unsigned char *dev_mask,
     const float *dev_invPoses,
+    const float *dev_sliceWeights,
     const int nSlices,
     const int roiW,
     const int roiH,
@@ -430,10 +435,30 @@ cudaError_t reconstructAnisoGaussGather(
         (gridMax.z - gridMin.z) / (float)gridDims.depth);
 
     anisoGaussGather_kernel<<<gridSize, blockSize>>>(
-        dev_slices, dev_mask, dev_invPoses, nSlices,
+        dev_slices, dev_mask, dev_invPoses, dev_sliceWeights, nSlices,
         roiW, roiH, invPixSize, halfW, invTwoSigma2, maxElevDist,
         gridMin, voxStep, gridDims, dev_outVol);
     return cudaGetLastError();
+}
+
+extern "C"
+cudaError_t reconstructAnisoGaussGather(
+    const unsigned char *dev_slices,
+    const unsigned char *dev_mask,
+    const float *dev_invPoses,
+    const int nSlices,
+    const int roiW,
+    const int roiH,
+    const float pixSize,
+    const float sigmaElMm,
+    const float3 gridMin,
+    const float3 gridMax,
+    const cudaExtent gridDims,
+    unsigned char *dev_outVol)
+{
+    return reconstructSpatiotemporalGaussGather(
+        dev_slices, dev_mask, dev_invPoses, nullptr, nSlices,
+        roiW, roiH, pixSize, sigmaElMm, gridMin, gridMax, gridDims, dev_outVol);
 }
 
 // Separable normalized masked 2D Gaussian pre-filter across batched ultrasound ROI slices.
