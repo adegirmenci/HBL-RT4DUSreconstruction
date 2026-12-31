@@ -61,6 +61,7 @@ cudaError_t interpolateVolume(int * dev_volume, const cudaExtent gridDims, int *
 extern "C"
 cudaError_t interpolateVolumeWithScratch(int * dev_volume, int * dev_scratch, int * dev_flag, const cudaExtent gridDims, int *outIterations = NULL);
 
+// Note: dev_invPoses must be 16-byte aligned (guaranteed for cudaMalloc base pointers and s*12 float offsets).
 extern "C"
 cudaError_t reconstructAnisoGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
 

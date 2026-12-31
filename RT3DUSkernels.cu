@@ -1,6 +1,7 @@
 // System includes
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <assert.h>
@@ -180,10 +181,14 @@ __global__ void interpolate_doublebuf_kernel(const int *volIn, int *volOut, cons
         volOut[idx] = 0;
     } else {
         volOut[idx] = -1;
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 9)
         unsigned int active = __activemask();
         if ((threadIdx.x & 31) == (__ffs(active) - 1)) {
             atomicExch(remainingFlag, 1);
         }
+#else
+        atomicExch(remainingFlag, 1);
+#endif
     }
 }
 
@@ -194,10 +199,14 @@ __global__ void checkNegOnes_kernel(const int *dev_volume, const cudaExtent grid
     if (idx >= nVoxels) { return; }
 
     if (dev_volume[idx] == -1) {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 9)
         unsigned int active = __activemask();
         if ((threadIdx.x & 31) == (__ffs(active) - 1)) {
             atomicExch(flag, 1);
         }
+#else
+        atomicExch(flag, 1);
+#endif
     }
 }
 
@@ -476,6 +485,9 @@ cudaError_t reconstructSpatiotemporalGaussGather(
     if (dev_slices == nullptr || dev_mask == nullptr || dev_invPoses == nullptr || dev_outVol == nullptr) {
         return cudaErrorInvalidValue;
     }
+    if ((((uintptr_t)dev_invPoses) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
 
     int blockSize = 256;
     int minGridSize = 0;
@@ -536,9 +548,10 @@ __global__ void maskedBlurHoriz_kernel(
 {
     __shared__ float sWeights[kMaxCachedGaussRadius + 1];
     int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int blockThreads = blockDim.x * blockDim.y;
     int maxCached = (radius <= kMaxCachedGaussRadius) ? radius : kMaxCachedGaussRadius;
-    if (tid <= maxCached) {
-        sWeights[tid] = __expf(-(float)(tid * tid) * invTwoSigma2);
+    for (int i = tid; i <= maxCached; i += blockThreads) {
+        sWeights[i] = __expf(-(float)(i * i) * invTwoSigma2);
     }
     __syncthreads();
 
@@ -581,9 +594,10 @@ __global__ void maskedBlurVert_kernel(
 {
     __shared__ float sWeights[kMaxCachedGaussRadius + 1];
     int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int blockThreads = blockDim.x * blockDim.y;
     int maxCached = (radius <= kMaxCachedGaussRadius) ? radius : kMaxCachedGaussRadius;
-    if (tid <= maxCached) {
-        sWeights[tid] = __expf(-(float)(tid * tid) * invTwoSigma2);
+    for (int i = tid; i <= maxCached; i += blockThreads) {
+        sWeights[i] = __expf(-(float)(i * i) * invTwoSigma2);
     }
     __syncthreads();
 
