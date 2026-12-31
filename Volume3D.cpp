@@ -483,12 +483,27 @@ bool Volume3D::addObsToVolume_gpu(const std::vector<int> &idx)
 bool Volume3D::computeConvHull()
 {
 	// Compute 3D QHull from per-slice 2D convex hull boundary vertices mapped into voxel coordinates
+	if (m_hullSeedPoints.size() < 4)
+	{
+		fprintf(stderr, "computeConvHull: insufficient hull seed points (%zu < 4).\n", m_hullSeedPoints.size());
+		return false;
+	}
+
+	const float spanX = m_boundingBoxMax.x - m_boundingBoxMin.x;
+	const float spanY = m_boundingBoxMax.y - m_boundingBoxMin.y;
+	const float spanZ = m_boundingBoxMax.z - m_boundingBoxMin.z;
+	if (spanX <= 0.0f || spanY <= 0.0f || spanZ <= 0.0f)
+	{
+		fprintf(stderr, "computeConvHull: degenerate bounding box span (%.4f, %.4f, %.4f).\n", spanX, spanY, spanZ);
+		return false;
+	}
+
 	m_convHullVerts.clear();
 	m_convHullVerts.reserve(m_hullSeedPoints.size());
 
-	const float invSpanX = (float)m_gridDimensions.width / (m_boundingBoxMax.x - m_boundingBoxMin.x);
-	const float invSpanY = (float)m_gridDimensions.height / (m_boundingBoxMax.y - m_boundingBoxMin.y);
-	const float invSpanZ = (float)m_gridDimensions.depth / (m_boundingBoxMax.z - m_boundingBoxMin.z);
+	const float invSpanX = (float)m_gridDimensions.width / spanX;
+	const float invSpanY = (float)m_gridDimensions.height / spanY;
+	const float invSpanZ = (float)m_gridDimensions.depth / spanZ;
 
 	for (size_t s = 0; s < m_hullSeedPoints.size(); ++s)
 	{
@@ -540,7 +555,11 @@ bool Volume3D::fillConvHull()
 	if (hullPlanes.size() > m_devHullPlanesCap)
 	{
 		if (dev_hullPlanes)
+		{
 			cudaFree(dev_hullPlanes);
+			dev_hullPlanes = NULL;
+			m_devHullPlanesCap = 0;
+		}
 		m_cudaStatus = cudaMalloc((void**)&dev_hullPlanes, hullPlanes.size() * sizeof(float4));
 		if (m_cudaStatus != cudaSuccess) {
 			fprintf(stderr, "cudaMalloc dev_hullPlanes failed!\n");

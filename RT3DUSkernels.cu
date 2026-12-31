@@ -23,6 +23,9 @@ extern "C"
 cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations);
 
 extern "C"
+cudaError_t interpolateVolumeWithScratch(int *dev_volume, int *dev_scratch, int *dev_flag, const cudaExtent gridDims, int *outIterations);
+
+extern "C"
 cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag);
 
 /**
@@ -177,7 +180,10 @@ __global__ void interpolate_doublebuf_kernel(const int *volIn, int *volOut, cons
         volOut[idx] = 0;
     } else {
         volOut[idx] = -1;
-        *remainingFlag = 1;
+        unsigned int active = __activemask();
+        if ((threadIdx.x & 31) == (__ffs(active) - 1)) {
+            atomicExch(remainingFlag, 1);
+        }
     }
 }
 
@@ -188,13 +194,17 @@ __global__ void checkNegOnes_kernel(const int *dev_volume, const cudaExtent grid
     if (idx >= nVoxels) { return; }
 
     if (dev_volume[idx] == -1) {
-        *flag = 1;
+        unsigned int active = __activemask();
+        if ((threadIdx.x & 31) == (__ffs(active) - 1)) {
+            atomicExch(flag, 1);
+        }
     }
 }
 
 extern "C"
 cudaError_t discretizePoints(const float4 *dev_points, float4 *dev_discPoints, int4 *dev_pointIdx, const int nPoints, const float3 mapRes, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims)
 {
+    if (nPoints <= 0) { return cudaSuccess; }
     int blockSize = 256;
     int minGridSize = 0;
     cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, discretizePoints_kernel, 0, nPoints);
@@ -207,6 +217,7 @@ cudaError_t discretizePoints(const float4 *dev_points, float4 *dev_discPoints, i
 extern "C"
 cudaError_t addObsToVolume(const int4 *dev_pointIdx, int *dev_volume, const int nPoints, const cudaExtent gridDims)
 {
+    if (nPoints <= 0) { return cudaSuccess; }
     int blockSize = 256;
     int minGridSize = 0;
     cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, addObsToVolume_kernel, 0, nPoints);
@@ -220,6 +231,7 @@ extern "C"
 cudaError_t fillConvHullGPU(int *dev_volume, const float4 *dev_hullPlanes, const int nFacets, const float tol, const cudaExtent gridDims)
 {
     int nVoxels = (int)(gridDims.width * gridDims.height * gridDims.depth);
+    if (nVoxels <= 0 || nFacets <= 0) { return cudaSuccess; }
     int blockSize = 256;
     int minGridSize = 0;
     cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, fillConvHull_kernel, 0, nVoxels);
@@ -230,26 +242,22 @@ cudaError_t fillConvHullGPU(int *dev_volume, const float4 *dev_hullPlanes, const
 }
 
 extern "C"
-cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations)
+cudaError_t interpolateVolumeWithScratch(int *dev_volume, int *dev_scratch, int *dev_flag, const cudaExtent gridDims, int *outIterations)
 {
     cudaError_t cudaStatus = cudaSuccess;
     int nVoxels = (int)(gridDims.width * gridDims.height * gridDims.depth);
+    if (nVoxels <= 0) {
+        if (outIterations != NULL) { *outIterations = 0; }
+        return cudaSuccess;
+    }
+    if (dev_volume == NULL || dev_scratch == NULL || dev_flag == NULL) {
+        return cudaErrorInvalidValue;
+    }
 
     int blockSize = 256;
     int minGridSize = 0;
     cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, interpolate_doublebuf_kernel, 0, nVoxels);
     int gridSize = (nVoxels + blockSize - 1) / blockSize;
-
-    int *dev_flag = NULL;
-    int *dev_scratch = NULL;
-    cudaStatus = cudaMalloc((void**)&dev_flag, sizeof(int));
-    if (cudaStatus != cudaSuccess) { return cudaStatus; }
-
-    cudaStatus = cudaMalloc((void**)&dev_scratch, (size_t)nVoxels * sizeof(int));
-    if (cudaStatus != cudaSuccess) {
-        cudaFree(dev_flag);
-        return cudaStatus;
-    }
 
     int *volIn = dev_volume;
     int *volOut = dev_scratch;
@@ -281,12 +289,36 @@ cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *o
         cudaStatus = cudaMemcpy(dev_volume, volIn, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToDevice);
     }
 
-    cudaFree(dev_scratch);
-    cudaFree(dev_flag);
-
     if (outIterations != NULL) {
         *outIterations = nLoops;
     }
+    return cudaStatus;
+}
+
+extern "C"
+cudaError_t interpolateVolume(int *dev_volume, const cudaExtent gridDims, int *outIterations)
+{
+    int nVoxels = (int)(gridDims.width * gridDims.height * gridDims.depth);
+    if (nVoxels <= 0) {
+        if (outIterations != NULL) { *outIterations = 0; }
+        return cudaSuccess;
+    }
+
+    int *dev_flag = NULL;
+    int *dev_scratch = NULL;
+    cudaError_t cudaStatus = cudaMalloc((void**)&dev_flag, sizeof(int));
+    if (cudaStatus != cudaSuccess) { return cudaStatus; }
+
+    cudaStatus = cudaMalloc((void**)&dev_scratch, (size_t)nVoxels * sizeof(int));
+    if (cudaStatus != cudaSuccess) {
+        cudaFree(dev_flag);
+        return cudaStatus;
+    }
+
+    cudaStatus = interpolateVolumeWithScratch(dev_volume, dev_scratch, dev_flag, gridDims, outIterations);
+
+    cudaFree(dev_scratch);
+    cudaFree(dev_flag);
     return cudaStatus;
 }
 
@@ -305,12 +337,18 @@ cudaError_t checkNegOnes(int *dev_volume, const cudaExtent gridDims, int *flag)
 
 // Single-pass beam-aligned elevation-Gaussian gather kernel.
 // Projects each 3D output voxel into each slice's local transducer frame,
-// bilinearly samples masked 2D ultrasound pixels, and accumulates an
-// elevation-Gaussian weighted average bounded by bracketing slices.
+// performs mask-aware bilinear sampling on 2D ultrasound pixels, and accumulates
+// an elevation-Gaussian (and optional temporal) weighted average bounded by
+// bracketing slices.
+//
+// Pose convention for dev_invPoses (nSlices x 12 floats, row-major 3x4 per slice):
+//   row 0 (m[0..3])  -> lx = row * pixSize      (axial depth along beam, mm)
+//   row 1 (m[4..7])  -> ly = elevation offset   (out-of-plane distance, mm)
+//   row 2 (m[8..11]) -> lz = halfW - col*pixSize (lateral coordinate, mm)
 __global__ void anisoGaussGather_kernel(
     const unsigned char *__restrict__ dev_slices,
     const unsigned char *__restrict__ dev_mask,
-    const float *__restrict__ dev_invPoses,
+    const float4 *__restrict__ dev_invPoses4,
     const float *__restrict__ dev_sliceWeights,
     const int nSlices,
     const int roiW,
@@ -319,6 +357,7 @@ __global__ void anisoGaussGather_kernel(
     const float halfW,
     const float invTwoSigma2,
     const float maxElevDist,
+    const float bracketTolMm,
     const float3 gridMin,
     const float3 voxStep,
     const cudaExtent gridDims,
@@ -351,13 +390,15 @@ __global__ void anisoGaussGather_kernel(
         float wt = (dev_sliceWeights != nullptr) ? dev_sliceWeights[s] : 1.0f;
         if (wt < 0.02f) { continue; }
 
-        const float *m = dev_invPoses + s * 12;
-        float ly = m[4] * wx + m[5] * wy + m[6] * wz + m[7];
+        float4 row1 = dev_invPoses4[s * 3 + 1];
+        float ly = row1.x * wx + row1.y * wy + row1.z * wz + row1.w;
         float absLy = fabsf(ly);
         if (absLy > maxElevDist) { continue; }
 
-        float lx = m[0] * wx + m[1] * wy + m[2] * wz + m[3];
-        float lz = m[8] * wx + m[9] * wy + m[10] * wz + m[11];
+        float4 row0 = dev_invPoses4[s * 3 + 0];
+        float4 row2 = dev_invPoses4[s * 3 + 2];
+        float lx = row0.x * wx + row0.y * wy + row0.z * wz + row0.w;
+        float lz = row2.x * wx + row2.y * wy + row2.z * wz + row2.w;
 
         float rf = lx * invPixSize;
         float cf = (halfW - lz) * invPixSize;
@@ -365,9 +406,6 @@ __global__ void anisoGaussGather_kernel(
         int ci = (int)floorf(cf + 0.5f);
         if (ri < 0 || ri >= roiH || ci < 0 || ci >= roiW) { continue; }
         if (dev_mask[ri * roiW + ci] == 0) { continue; }
-
-        if (ly >= -0.6f) { hasPos = true; }
-        if (ly <=  0.6f) { hasNeg = true; }
 
         int r0 = (int)floorf(rf);
         int c0 = (int)floorf(cf);
@@ -380,13 +418,25 @@ __global__ void anisoGaussGather_kernel(
         if (r0 >= roiH) { r0 = roiH - 1; dr = 0.0f; }
         if (c0 >= roiW) { c0 = roiW - 1; dc = 0.0f; }
 
+        int idx00 = r0 * roiW + c0;
+        int idx01 = r0 * roiW + c1;
+        int idx10 = r1 * roiW + c0;
+        int idx11 = r1 * roiW + c1;
+
+        // Mask-aware normalized bilinear interpolation prevents zero/background bleed at sector edges
+        float w00 = (dev_mask[idx00] != 0) ? ((1.0f - dc) * (1.0f - dr)) : 0.0f;
+        float w01 = (dev_mask[idx01] != 0) ? (dc * (1.0f - dr)) : 0.0f;
+        float w10 = (dev_mask[idx10] != 0) ? ((1.0f - dc) * dr) : 0.0f;
+        float w11 = (dev_mask[idx11] != 0) ? (dc * dr) : 0.0f;
+        float wBil = w00 + w01 + w10 + w11;
+        if (wBil <= 1e-6f) { continue; }
+
+        if (ly >= -bracketTolMm) { hasPos = true; }
+        if (ly <=  bracketTolMm) { hasNeg = true; }
+
         const unsigned char *img = dev_slices + (size_t)s * sliceStride;
-        float v00 = (float)img[r0 * roiW + c0];
-        float v01 = (float)img[r0 * roiW + c1];
-        float v10 = (float)img[r1 * roiW + c0];
-        float v11 = (float)img[r1 * roiW + c1];
-        float val = (v00 * (1.0f - dc) + v01 * dc) * (1.0f - dr)
-                  + (v10 * (1.0f - dc) + v11 * dc) * dr;
+        float val = (w00 * (float)img[idx00] + w01 * (float)img[idx01]
+                   + w10 * (float)img[idx10] + w11 * (float)img[idx11]) / wBil;
 
         float w = __expf(-ly * ly * invTwoSigma2) * wt;
         sumVal += w * val;
@@ -420,6 +470,13 @@ cudaError_t reconstructSpatiotemporalGaussGather(
     unsigned char *dev_outVol)
 {
     int nVoxels = (int)(gridDims.width * gridDims.height * gridDims.depth);
+    if (nVoxels <= 0 || nSlices <= 0 || roiW <= 0 || roiH <= 0 || pixSize <= 0.0f || sigmaElMm <= 0.0f) {
+        return cudaErrorInvalidValue;
+    }
+    if (dev_slices == nullptr || dev_mask == nullptr || dev_invPoses == nullptr || dev_outVol == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+
     int blockSize = 256;
     int minGridSize = 0;
     cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, anisoGaussGather_kernel, 0, nVoxels);
@@ -429,14 +486,15 @@ cudaError_t reconstructSpatiotemporalGaussGather(
     float halfW = (roiW * 0.5f) * pixSize;
     float invTwoSigma2 = 0.5f / (sigmaElMm * sigmaElMm);
     float maxElevDist = 3.5f * sigmaElMm;
+    const float bracketTolMm = 0.6f;
     float3 voxStep = make_float3(
         (gridMax.x - gridMin.x) / (float)gridDims.width,
         (gridMax.y - gridMin.y) / (float)gridDims.height,
         (gridMax.z - gridMin.z) / (float)gridDims.depth);
 
     anisoGaussGather_kernel<<<gridSize, blockSize>>>(
-        dev_slices, dev_mask, dev_invPoses, dev_sliceWeights, nSlices,
-        roiW, roiH, invPixSize, halfW, invTwoSigma2, maxElevDist,
+        dev_slices, dev_mask, reinterpret_cast<const float4*>(dev_invPoses), dev_sliceWeights, nSlices,
+        roiW, roiH, invPixSize, halfW, invTwoSigma2, maxElevDist, bracketTolMm,
         gridMin, voxStep, gridDims, dev_outVol);
     return cudaGetLastError();
 }
@@ -463,6 +521,8 @@ cudaError_t reconstructAnisoGaussGather(
 
 // Separable normalized masked 2D Gaussian pre-filter across batched ultrasound ROI slices.
 // Pass 1 (horizontal): blurs (img * mask) and mask weights independently into float buffers.
+static constexpr int kMaxCachedGaussRadius = 64;
+
 __global__ void maskedBlurHoriz_kernel(
     const unsigned char *__restrict__ dev_inSlices,
     const unsigned char *__restrict__ dev_mask,
@@ -474,6 +534,14 @@ __global__ void maskedBlurHoriz_kernel(
     float *__restrict__ dev_tmpNum,
     float *__restrict__ dev_tmpDen)
 {
+    __shared__ float sWeights[kMaxCachedGaussRadius + 1];
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int maxCached = (radius <= kMaxCachedGaussRadius) ? radius : kMaxCachedGaussRadius;
+    if (tid <= maxCached) {
+        sWeights[tid] = __expf(-(float)(tid * tid) * invTwoSigma2);
+    }
+    __syncthreads();
+
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int r = blockIdx.y * blockDim.y + threadIdx.y;
     int s = blockIdx.z;
@@ -488,12 +556,12 @@ __global__ void maskedBlurHoriz_kernel(
     int rowBase = r * roiW;
     for (int dc = -radius; dc <= radius; ++dc) {
         int cc = c + dc;
-        if (cc < 0) { cc = 0; }
-        if (cc >= roiW) { cc = roiW - 1; }
-        float m = (dev_mask[rowBase + cc] != 0) ? 1.0f : 0.0f;
-        float w = __expf(-(float)(dc * dc) * invTwoSigma2);
-        sumN += w * m * (float)img[rowBase + cc];
-        sumD += w * m;
+        if (cc < 0 || cc >= roiW) { continue; }
+        if (dev_mask[rowBase + cc] == 0) { continue; }
+        int ad = (dc < 0) ? -dc : dc;
+        float w = (ad <= kMaxCachedGaussRadius) ? sWeights[ad] : __expf(-(float)(ad * ad) * invTwoSigma2);
+        sumN += w * (float)img[rowBase + cc];
+        sumD += w;
     }
     dev_tmpNum[outIdx] = sumN;
     dev_tmpDen[outIdx] = sumD;
@@ -511,6 +579,14 @@ __global__ void maskedBlurVert_kernel(
     const float invTwoSigma2,
     unsigned char *__restrict__ dev_outSlices)
 {
+    __shared__ float sWeights[kMaxCachedGaussRadius + 1];
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int maxCached = (radius <= kMaxCachedGaussRadius) ? radius : kMaxCachedGaussRadius;
+    if (tid <= maxCached) {
+        sWeights[tid] = __expf(-(float)(tid * tid) * invTwoSigma2);
+    }
+    __syncthreads();
+
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int r = blockIdx.y * blockDim.y + threadIdx.y;
     int s = blockIdx.z;
@@ -529,9 +605,9 @@ __global__ void maskedBlurVert_kernel(
     float sumD = 0.0f;
     for (int dr = -radius; dr <= radius; ++dr) {
         int rr = r + dr;
-        if (rr < 0) { rr = 0; }
-        if (rr >= roiH) { rr = roiH - 1; }
-        float w = __expf(-(float)(dr * dr) * invTwoSigma2);
+        if (rr < 0 || rr >= roiH) { continue; }
+        int ad = (dr < 0) ? -dr : dr;
+        float w = (ad <= kMaxCachedGaussRadius) ? sWeights[ad] : __expf(-(float)(ad * ad) * invTwoSigma2);
         size_t idx = (size_t)rr * (size_t)roiW + (size_t)c;
         sumN += w * numSlice[idx];
         sumD += w * denSlice[idx];
@@ -556,8 +632,18 @@ cudaError_t maskedBlurSlices2D(
     float *dev_tmpDen,
     unsigned char *dev_outSlices)
 {
+    if (nSlices <= 0 || roiW <= 0 || roiH <= 0 || pixSize <= 0.0f) {
+        return cudaErrorInvalidValue;
+    }
+    if (dev_inSlices == nullptr || dev_mask == nullptr || dev_outSlices == nullptr) {
+        return cudaErrorInvalidValue;
+    }
     if (sigmaInMm <= 0.0f) {
+        if (dev_outSlices == dev_inSlices) { return cudaSuccess; }
         return cudaMemcpy(dev_outSlices, dev_inSlices, (size_t)nSlices * (size_t)roiW * (size_t)roiH, cudaMemcpyDeviceToDevice);
+    }
+    if (dev_tmpNum == nullptr || dev_tmpDen == nullptr) {
+        return cudaErrorInvalidValue;
     }
     float sigmaPx = sigmaInMm / pixSize;
     int radius = (int)ceilf(3.0f * sigmaPx);

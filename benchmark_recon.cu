@@ -20,6 +20,16 @@
 
 #include <cuda_runtime.h>
 
+#define CUDA_CHECK(call)                                                                           \
+    do {                                                                                           \
+        cudaError_t _err = (call);                                                                 \
+        if (_err != cudaSuccess) {                                                                 \
+            fprintf(stderr, "CUDA error at %s:%d (%s): %s\n", __FILE__, __LINE__, #call,           \
+                    cudaGetErrorString(_err));                                                     \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (0)
+
 extern "C" {
 #include <libqhull_r/qhull_ra.h>
 }
@@ -288,31 +298,31 @@ static TimingResult runOriginal(const SweepDataset &ds, std::vector<int> &outVol
     float4 *d_obs = nullptr, *d_disc = nullptr;
     int4 *d_idx = nullptr;
     int *d_vol = nullptr;
-    cudaMalloc(&d_obs, (size_t)nPoints * sizeof(float4));
-    cudaMalloc(&d_disc, (size_t)nPoints * sizeof(float4));
-    cudaMalloc(&d_idx, (size_t)nPoints * sizeof(int4));
-    cudaMalloc(&d_vol, (size_t)nVoxels * sizeof(int));
+    CUDA_CHECK(cudaMalloc(&d_obs, (size_t)nPoints * sizeof(float4)));
+    CUDA_CHECK(cudaMalloc(&d_disc, (size_t)nPoints * sizeof(float4)));
+    CUDA_CHECK(cudaMalloc(&d_idx, (size_t)nPoints * sizeof(int4)));
+    CUDA_CHECK(cudaMalloc(&d_vol, (size_t)nVoxels * sizeof(int)));
 
     auto t0 = Clock::now();
-    cudaMemset(d_vol, -1, (size_t)nVoxels * sizeof(int));
-    cudaMemcpy(d_obs, ds.obs.data(), (size_t)nPoints * sizeof(float4), cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemset(d_vol, -1, (size_t)nVoxels * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_obs, ds.obs.data(), (size_t)nPoints * sizeof(float4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
     double h2d = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
-    discretizePoints(d_obs, d_disc, d_idx, nPoints, ds.res, ds.bbMin, ds.bbMax, ds.dims);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(discretizePoints(d_obs, d_disc, d_idx, nPoints, ds.res, ds.bbMin, ds.bbMax, ds.dims));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.discretizeMs = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
-    addObsToVolume(d_idx, d_vol, nPoints, ds.dims);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(addObsToVolume(d_idx, d_vol, nPoints, ds.dims));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.gridMs = elapsedMs(t0, Clock::now());
 
     // Original CPU convex hull on ALL occupied voxels + CPU nested facet check
     t0 = Clock::now();
     std::vector<int> h_vol(nVoxels);
-    cudaMemcpy(h_vol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(h_vol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost));
 
     std::vector<coordT> pts;
     pts.reserve(nVoxels);
@@ -364,36 +374,37 @@ static TimingResult runOriginal(const SweepDataset &ds, std::vector<int> &outVol
     int curlong, totlong;
     qh_memfreeshort(qh, &curlong, &totlong);
 
-    cudaMemcpy(d_vol, h_vol.data(), (size_t)nVoxels * sizeof(int), cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemcpy(d_vol, h_vol.data(), (size_t)nVoxels * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.fillHullMs = elapsedMs(tFill, Clock::now());
 
     // Baseline GPU interpolate loop
     t0 = Clock::now();
     int blockSize = 256, minGrid = 0;
-    cudaOccupancyMaxPotentialBlockSize(&minGrid, &blockSize, orig_interpolate_kernel, 0, nVoxels);
+    CUDA_CHECK(cudaOccupancyMaxPotentialBlockSize(&minGrid, &blockSize, orig_interpolate_kernel, 0, nVoxels));
     int gridSize = (nVoxels + blockSize - 1) / blockSize;
     int *d_flag = nullptr, h_flag = 1, nLoops = 0;
-    cudaMalloc(&d_flag, sizeof(int));
+    CUDA_CHECK(cudaMalloc(&d_flag, sizeof(int)));
     while ((h_flag > 0) || (nLoops < 1000)) {
-        cudaMemset(d_flag, 0, sizeof(int));
+        CUDA_CHECK(cudaMemset(d_flag, 0, sizeof(int)));
         orig_interpolate_kernel<<<gridSize, blockSize>>>(d_vol, ds.dims);
-        checkNegOnes(d_vol, ds.dims, d_flag);
-        cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(checkNegOnes(d_vol, ds.dims, d_flag));
+        CUDA_CHECK(cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost));
         nLoops++;
     }
-    cudaFree(d_flag);
+    CUDA_CHECK(cudaFree(d_flag));
     tr.interpIters = nLoops;
     tr.interpMs = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
     outVol.resize(nVoxels);
-    cudaMemcpy(outVol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemcpy(outVol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
     double d2h = elapsedMs(t0, Clock::now());
     tr.xferMs = h2d + d2h;
 
-    cudaFree(d_obs); cudaFree(d_disc); cudaFree(d_idx); cudaFree(d_vol);
+    CUDA_CHECK(cudaFree(d_obs)); CUDA_CHECK(cudaFree(d_disc)); CUDA_CHECK(cudaFree(d_idx)); CUDA_CHECK(cudaFree(d_vol));
     return tr;
 }
 
@@ -405,24 +416,24 @@ static TimingResult runOptimized(const SweepDataset &ds, std::vector<int> &outVo
     float4 *d_obs = nullptr;
     int4 *d_idx = nullptr;
     int *d_vol = nullptr;
-    cudaMalloc(&d_obs, (size_t)nPoints * sizeof(float4));
-    cudaMalloc(&d_idx, (size_t)nPoints * sizeof(int4));
-    cudaMalloc(&d_vol, (size_t)nVoxels * sizeof(int));
+    CUDA_CHECK(cudaMalloc(&d_obs, (size_t)nPoints * sizeof(float4)));
+    CUDA_CHECK(cudaMalloc(&d_idx, (size_t)nPoints * sizeof(int4)));
+    CUDA_CHECK(cudaMalloc(&d_vol, (size_t)nVoxels * sizeof(int)));
 
     auto t0 = Clock::now();
-    cudaMemset(d_vol, -1, (size_t)nVoxels * sizeof(int));
-    cudaMemcpy(d_obs, ds.obs.data(), (size_t)nPoints * sizeof(float4), cudaMemcpyHostToDevice);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemset(d_vol, -1, (size_t)nVoxels * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_obs, ds.obs.data(), (size_t)nPoints * sizeof(float4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaDeviceSynchronize());
     double h2d = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
-    discretizePoints(d_obs, nullptr, d_idx, nPoints, ds.res, ds.bbMin, ds.bbMax, ds.dims);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(discretizePoints(d_obs, nullptr, d_idx, nPoints, ds.res, ds.bbMin, ds.bbMax, ds.dims));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.discretizeMs = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
-    addObsToVolume(d_idx, d_vol, nPoints, ds.dims);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(addObsToVolume(d_idx, d_vol, nPoints, ds.dims));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.gridMs = elapsedMs(t0, Clock::now());
 
     // Optimized QHull on 2D mask convex hull vertices ONLY
@@ -464,27 +475,27 @@ static TimingResult runOptimized(const SweepDataset &ds, std::vector<int> &outVo
     // GPU parallel half-space fillConvHull
     auto tFill = Clock::now();
     float4 *d_planes = nullptr;
-    cudaMalloc(&d_planes, planes.size() * sizeof(float4));
-    cudaMemcpy(d_planes, planes.data(), planes.size() * sizeof(float4), cudaMemcpyHostToDevice);
-    fillConvHullGPU(d_vol, d_planes, (int)planes.size(), tol, ds.dims);
-    cudaDeviceSynchronize();
-    cudaFree(d_planes);
+    CUDA_CHECK(cudaMalloc(&d_planes, planes.size() * sizeof(float4)));
+    CUDA_CHECK(cudaMemcpy(d_planes, planes.data(), planes.size() * sizeof(float4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(fillConvHullGPU(d_vol, d_planes, (int)planes.size(), tol, ds.dims));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(d_planes));
     tr.fillHullMs = elapsedMs(tFill, Clock::now());
 
     // Double-buffered GPU interpolate
     t0 = Clock::now();
-    interpolateVolume(d_vol, ds.dims, &tr.interpIters);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(interpolateVolume(d_vol, ds.dims, &tr.interpIters));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.interpMs = elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
     outVol.resize(nVoxels);
-    cudaMemcpy(outVol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemcpy(outVol.data(), d_vol, (size_t)nVoxels * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
     double d2h = elapsedMs(t0, Clock::now());
     tr.xferMs = h2d + d2h;
 
-    cudaFree(d_obs); cudaFree(d_idx); cudaFree(d_vol);
+    CUDA_CHECK(cudaFree(d_obs)); CUDA_CHECK(cudaFree(d_idx)); CUDA_CHECK(cudaFree(d_vol));
     return tr;
 }
 
@@ -502,58 +513,58 @@ static GatherTimingResult runAnisoGaussGather(
     uint8_t *d_slices = nullptr, *d_blurred = nullptr, *d_mask = nullptr, *d_out = nullptr;
     float *d_invPoses = nullptr, *d_tmpNum = nullptr, *d_tmpDen = nullptr, *d_weights = nullptr;
 
-    cudaMalloc(&d_slices, nSliceBytes);
-    cudaMalloc(&d_mask, ds.maskData.size());
-    cudaMalloc(&d_invPoses, ds.invPoses.size() * sizeof(float));
-    cudaMalloc(&d_out, nVoxels);
+    CUDA_CHECK(cudaMalloc(&d_slices, nSliceBytes));
+    CUDA_CHECK(cudaMalloc(&d_mask, ds.maskData.size()));
+    CUDA_CHECK(cudaMalloc(&d_invPoses, ds.invPoses.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, nVoxels));
     if (sliceWeights != nullptr) {
-        cudaMalloc(&d_weights, sliceWeights->size() * sizeof(float));
+        CUDA_CHECK(cudaMalloc(&d_weights, sliceWeights->size() * sizeof(float)));
     }
     if (sigmaInMm > 0.0f) {
-        cudaMalloc(&d_blurred, nSliceBytes);
-        cudaMalloc(&d_tmpNum, nSliceBytes * sizeof(float));
-        cudaMalloc(&d_tmpDen, nSliceBytes * sizeof(float));
+        CUDA_CHECK(cudaMalloc(&d_blurred, nSliceBytes));
+        CUDA_CHECK(cudaMalloc(&d_tmpNum, nSliceBytes * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_tmpDen, nSliceBytes * sizeof(float)));
     }
-    cudaMemcpy(d_mask, ds.maskData.data(), ds.maskData.size(), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_mask, ds.maskData.data(), ds.maskData.size(), cudaMemcpyHostToDevice));
 
     auto t0 = Clock::now();
-    cudaMemcpy(d_slices, ds.sliceImages.data(), nSliceBytes, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_invPoses, ds.invPoses.data(), ds.invPoses.size() * sizeof(float), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(d_slices, ds.sliceImages.data(), nSliceBytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_invPoses, ds.invPoses.data(), ds.invPoses.size() * sizeof(float), cudaMemcpyHostToDevice));
     if (d_weights) {
-        cudaMemcpy(d_weights, sliceWeights->data(), sliceWeights->size() * sizeof(float), cudaMemcpyHostToDevice);
+        CUDA_CHECK(cudaMemcpy(d_weights, sliceWeights->data(), sliceWeights->size() * sizeof(float), cudaMemcpyHostToDevice));
     }
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaDeviceSynchronize());
     double h2d = elapsedMs(t0, Clock::now());
 
     double blurMs = 0.0;
     const uint8_t *d_srcSlices = d_slices;
     if (sigmaInMm > 0.0f) {
         t0 = Clock::now();
-        maskedBlurSlices2D(d_slices, d_mask, ds.nSlices, ds.roiW, ds.roiH, ds.pixSize, sigmaInMm, d_tmpNum, d_tmpDen, d_blurred);
-        cudaDeviceSynchronize();
+        CUDA_CHECK(maskedBlurSlices2D(d_slices, d_mask, ds.nSlices, ds.roiW, ds.roiH, ds.pixSize, sigmaInMm, d_tmpNum, d_tmpDen, d_blurred));
+        CUDA_CHECK(cudaDeviceSynchronize());
         blurMs = elapsedMs(t0, Clock::now());
         d_srcSlices = d_blurred;
     }
     if (outBlurMs) { *outBlurMs = blurMs; }
 
     t0 = Clock::now();
-    reconstructSpatiotemporalGaussGather(
+    CUDA_CHECK(reconstructSpatiotemporalGaussGather(
         d_srcSlices, d_mask, d_invPoses, d_weights, ds.nSlices,
         ds.roiW, ds.roiH, ds.pixSize, sigmaElMm,
-        ds.bbMin, ds.bbMax, ds.dims, d_out);
-    cudaDeviceSynchronize();
+        ds.bbMin, ds.bbMax, ds.dims, d_out));
+    CUDA_CHECK(cudaDeviceSynchronize());
     tr.kernelMs = blurMs + elapsedMs(t0, Clock::now());
 
     t0 = Clock::now();
     outVol.resize(nVoxels);
-    cudaMemcpy(outVol.data(), d_out, nVoxels, cudaMemcpyDeviceToHost);
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaMemcpy(outVol.data(), d_out, nVoxels, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaDeviceSynchronize());
     double d2h = elapsedMs(t0, Clock::now());
     tr.xferMs = h2d + d2h;
 
-    cudaFree(d_slices); cudaFree(d_mask); cudaFree(d_invPoses); cudaFree(d_out);
-    if (d_weights) { cudaFree(d_weights); }
-    if (d_blurred) { cudaFree(d_blurred); cudaFree(d_tmpNum); cudaFree(d_tmpDen); }
+    CUDA_CHECK(cudaFree(d_slices)); CUDA_CHECK(cudaFree(d_mask)); CUDA_CHECK(cudaFree(d_invPoses)); CUDA_CHECK(cudaFree(d_out));
+    if (d_weights) { CUDA_CHECK(cudaFree(d_weights)); }
+    if (d_blurred) { CUDA_CHECK(cudaFree(d_blurred)); CUDA_CHECK(cudaFree(d_tmpNum)); CUDA_CHECK(cudaFree(d_tmpDen)); }
     return tr;
 }
 
@@ -573,7 +584,7 @@ static SweepDataset buildMultiBeatSweep(const SweepDataset &singleBeat, int beat
     mb.sliceImages.resize((size_t)mb.nSlices * sliceStride);
     mb.invPoses.resize((size_t)mb.nSlices * 12);
 
-    // Replicate each angle across beatsPerAngle cardiac cycles with small realistic +/-0.4 deg / +/-0.3 mm micro-dither
+    // Replicate each angle across beatsPerAngle cardiac cycles with sub-mm elevation translation micro-dither (+/-0.3 mm)
     for (int s = 0; s < singleBeat.nSlices; ++s) {
         const uint8_t *srcImg = singleBeat.sliceImages.data() + (size_t)s * sliceStride;
         const float *srcPose = singleBeat.invPoses.data() + (size_t)s * 12;
@@ -595,13 +606,13 @@ int main(int argc, char **argv) {
     if (!loadMask(maskPath, mask)) return 1;
 
     cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     printf("GPU: %s (SM %d.%d, %.1f GB)\n", prop.name, prop.major, prop.minor, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
     printf("Mask: %dx%d ROI, %d active pixels/slice, %zu 2D hull vertices\n\n",
            mask.roiW, mask.roiH, mask.activePixels, mask.hull2D.size());
 
     // Warm up CUDA context
-    cudaFree(0);
+    CUDA_CHECK(cudaFree(0));
 
     const int sliceCounts[3] = {20, 30, 40};
     for (int c = 0; c < 3; ++c) {
@@ -738,11 +749,37 @@ int main(int argc, char **argv) {
                    dsMB.dims.width, dsMB.dims.height, dsMB.dims.depth, (double)nVox / 1e6);
             printf("  Single phase  (sigma_el=%.1f mm, sigma_t=%.1f ms): kernel=%.2f ms, xfer=%.2f ms, TOTAL=%.2f ms (active vox: %zu)\n",
                    sigmaElHi, sigmaTMsec, avg.kernelMs, avg.xferMs, avg.totalMs(), activeVox);
-            printf("  15-bin (25 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e\n",
+            printf("  15-bin (25 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e (incl. per-bin H2D)\n",
                    15.0 * avg.kernelMs, 1000.0 / (15.0 * avg.kernelMs), 15.0 * avg.totalMs());
-            printf("  30-bin (50 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e | 30-bin VRAM: %.1f MB\n\n",
+            printf("  30-bin (50 Hz) full 4D : %.1f ms GPU-res (%.1f Hz) | %.1f ms e2e (incl. per-bin H2D) | 30-bin VRAM: %.1f MB\n\n",
                    30.0 * avg.kernelMs, 1000.0 / (30.0 * avg.kernelMs), 30.0 * avg.totalMs(), vram30MB);
         }
+    }
+
+    // Verify wt < 0.02f temporal early-skip path: appending out-of-phase (wt = 0.0) slices must yield identical output
+    {
+        SweepDataset dsTest = buildSyntheticSweep(mask, 20, 2.0f, 1.0f, false);
+        std::vector<float> wBase((size_t)dsTest.nSlices, 1.0f);
+        std::vector<uint8_t> volBase, volPadded;
+        runAnisoGaussGather(dsTest, 2.5f, 0.0f, volBase, nullptr, &wBase);
+
+        SweepDataset dsPadded = dsTest;
+        const size_t sliceStride = (size_t)dsTest.roiW * (size_t)dsTest.roiH;
+        dsPadded.nSlices = dsTest.nSlices * 2;
+        dsPadded.sliceImages.resize((size_t)dsPadded.nSlices * sliceStride, 255);
+        dsPadded.invPoses.resize((size_t)dsPadded.nSlices * 12);
+        std::copy(dsTest.invPoses.begin(), dsTest.invPoses.end(), dsPadded.invPoses.begin() + dsTest.invPoses.size());
+        std::vector<float> wPadded((size_t)dsPadded.nSlices, 0.0f);
+        std::fill(wPadded.begin(), wPadded.begin() + dsTest.nSlices, 1.0f);
+        runAnisoGaussGather(dsPadded, 2.5f, 0.0f, volPadded, nullptr, &wPadded);
+
+        size_t mismatch = 0;
+        for (size_t i = 0; i < volBase.size(); ++i) {
+            if (volBase[i] != volPadded[i]) { mismatch++; }
+        }
+        printf("Temporal skip verification (wt < 0.02): %s (%zu / %zu mismatches)\n",
+               mismatch == 0 ? "PASS" : "FAIL", mismatch, volBase.size());
+        if (mismatch != 0) { return 1; }
     }
 
     return 0;
