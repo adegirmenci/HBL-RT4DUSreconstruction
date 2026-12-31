@@ -53,7 +53,23 @@ extern "C"
 cudaError_t addObsToVolume(const int4 * dev_pointIdx, int * dev_volume, const int nPoints, const cudaExtent gridDims);
 
 extern "C"
-cudaError_t interpolateVolume(int * dev_volume, const cudaExtent gridDims);
+cudaError_t fillConvHullGPU(int * dev_volume, const float4 * dev_hullPlanes, const int nFacets, const float tol, const cudaExtent gridDims);
+
+extern "C"
+cudaError_t interpolateVolume(int * dev_volume, const cudaExtent gridDims, int *outIterations = NULL);
+
+extern "C"
+cudaError_t interpolateVolumeWithScratch(int * dev_volume, int * dev_scratch, int * dev_flag, const cudaExtent gridDims, int *outIterations = NULL);
+
+// Note: dev_invPoses must be 16-byte aligned (guaranteed for cudaMalloc base pointers and s*12 float offsets).
+extern "C"
+cudaError_t reconstructAnisoGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
+
+extern "C"
+cudaError_t reconstructSpatiotemporalGaussGather(const unsigned char *dev_slices, const unsigned char *dev_mask, const float *dev_invPoses, const float *dev_sliceWeights, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaElMm, const float3 gridMin, const float3 gridMax, const cudaExtent gridDims, unsigned char *dev_outVol);
+
+extern "C"
+cudaError_t maskedBlurSlices2D(const unsigned char *dev_inSlices, const unsigned char *dev_mask, const int nSlices, const int roiW, const int roiH, const float pixSize, const float sigmaInMm, float *dev_tmpNum, float *dev_tmpDen, unsigned char *dev_outSlices);
 
 static int next_power_of_two(float a_F){
 	if (a_F < 0.0f)
@@ -191,12 +207,15 @@ private:
 	// QHull
 	Qhull qhull;
 	std::vector<orgQhull::float3qhull> m_convHullVerts;
+	std::vector<float3> m_hullSeedPoints; // 2D mask convex hull vertices transformed into 3D world space
 
 	// GPU
 	float4 *dev_observations;
 	float4 *dev_discretizedObservations;
 	int4 * dev_obsIndices;
 	int *dev_volume;
+	float4 *dev_hullPlanes;
+	size_t m_devHullPlanesCap;
 	cudaError_t m_cudaStatus;
 
 	void handleCUDAerror();

@@ -14,6 +14,8 @@ Volume3D::Volume3D(QObject *parent) : QObject(parent), m_nFrames(0)
 	dev_discretizedObservations = NULL;
 	dev_obsIndices = NULL;
 	dev_volume = NULL;
+	dev_hullPlanes = NULL;
+	m_devHullPlanesCap = 0;
 
 	// for the comparison in computeBoundingBox() to work on the first run, need to set these defaults
 	m_boundingBoxMin.x = std::numeric_limits<float>::infinity();
@@ -69,6 +71,8 @@ Volume3D::~Volume3D()
 		cudaFree(dev_obsIndices);
 	if (dev_volume)
 		cudaFree(dev_volume);
+	if (dev_hullPlanes)
+		cudaFree(dev_hullPlanes);
 
 	ms_nVolumes--;
 
@@ -154,16 +158,25 @@ void Volume3D::transformPlane(const int idx)
     //std::cout << "T_CT_IMG\n" << T_CT_IMG << std::endl;
     //std::cout << "emData_\n" << m_frames[idx].emData_ << std::endl;
 
+	// Extract 2D boundary extremes per row (leftmost/rightmost active mask pixel)
+	// and compute the 2D convex hull of this slice's mask for fast exact 3D QHull.
+	std::vector<cv::Point2i> rowExtremes;
+	rowExtremes.reserve(static_cast<size_t>(nRows) * 2);
+
 	for (int row = 0; row < nRows; row++)
 	{
 		const unsigned char* maskRow = m_frames[idx].mask_.ptr<unsigned char>(row);
+		int firstCol = -1;
+		int lastCol = -1;
 
 		for (int col = 0; col < m_frames[idx].image_.cols; col++)
 		{
-			//std::cout << (int)maskRow[col] << std::endl;
 			if ((int)maskRow[col]) // not masked
 			{
-                cv::Matx41d tmpPt(static_cast<double>(col)*pixSize, static_cast<double>(row)*pixSize, 0.0, 1.0);
+				if (firstCol < 0) { firstCol = col; }
+				lastCol = col;
+
+				cv::Matx41d tmpPt(static_cast<double>(col)*pixSize, static_cast<double>(row)*pixSize, 0.0, 1.0);
 				cv::Matx41d res = premul * tmpPt;
 
 				float4 tmp;
@@ -172,25 +185,30 @@ void Volume3D::transformPlane(const int idx)
 				tmp.z = (float)res(2);
 				tmp.w = 1.0f*(int)m_frames[idx].image_.at<unsigned char>(row, col);
 
-				//// debug print
-				//if ((row == nRows / 2) && (col == m_frames[idx].image_.cols / 2))
-				//{
-				//	std::cout << "tmpPt\n" << tmpPt << std::endl;
-				//	std::cout << "res\n" << res << std::endl;
-				//}
-
-				//if (col < 5)
-				//	printf("%.4f %.4f %.4f\n", tmp.x, tmp.y, tmp.z);
-
 				m_observations.push_back(tmp);
 				obsIdxAndLength.y += 1;
-
-				//if (out.size() == 1)
-				//{
-				//	std::cout << "temp\n" << tmpPt << std::endl;
-				//	std::cout << "Result\n" << res << std::endl;
-				//}
 			}
+		}
+
+		if (firstCol >= 0) {
+			rowExtremes.push_back(cv::Point2i(firstCol, row));
+			if (lastCol != firstCol) {
+				rowExtremes.push_back(cv::Point2i(lastCol, row));
+			}
+		}
+	}
+
+	if (!rowExtremes.empty()) {
+		std::vector<cv::Point2i> hull2D;
+		cv::convexHull(rowExtremes, hull2D);
+		for (size_t h = 0; h < hull2D.size(); ++h) {
+			cv::Matx41d tmpPt(static_cast<double>(hull2D[h].x)*pixSize, static_cast<double>(hull2D[h].y)*pixSize, 0.0, 1.0);
+			cv::Matx41d res = premul * tmpPt;
+			float3 pt;
+			pt.x = (float)res(0);
+			pt.y = (float)res(1);
+			pt.z = (float)res(2);
+			m_hullSeedPoints.push_back(pt);
 		}
 	}
 
@@ -464,183 +482,145 @@ bool Volume3D::addObsToVolume_gpu(const std::vector<int> &idx)
 
 bool Volume3D::computeConvHull()
 {
-	// resize volume
-	int nElems = m_gridDimensions.width * m_gridDimensions.height * m_gridDimensions.depth;
-	if (m_volume.size() != nElems)
+	// Compute 3D QHull from per-slice 2D convex hull boundary vertices mapped into voxel coordinates
+	if (m_hullSeedPoints.size() < 4)
 	{
-		m_volume.resize(nElems);
-		printf("Resizing m_volume to accomodate CUDA array dev_volume.\n");
-	}
-
-	// transfer volume
-	printf("CUDA memcpy dev_volume to m_volume, %d x %d x %d.\n", m_gridDimensions.width, m_gridDimensions.height, m_gridDimensions.depth);
-	m_cudaStatus = cudaMemcpy(&(m_volume[0]), dev_volume, nElems * sizeof(int), cudaMemcpyDeviceToHost);
-	if (m_cudaStatus != cudaSuccess) {
-		fprintf(stderr, "cudaMemcpy failed!");
-		handleCUDAerror();
+		fprintf(stderr, "computeConvHull: insufficient hull seed points (%zu < 4).\n", m_hullSeedPoints.size());
 		return false;
 	}
 
-	// get non-negative elements and put into Qhull
-    // TODO: limit iteration to bounding box only
-	printf("\nRun QHull.\n");
-	m_convHullVerts.clear();
-	size_t linIdx = 0;
-	for (size_t k = 0; k < m_gridDimensions.depth; k++)
+	const float spanX = m_boundingBoxMax.x - m_boundingBoxMin.x;
+	const float spanY = m_boundingBoxMax.y - m_boundingBoxMin.y;
+	const float spanZ = m_boundingBoxMax.z - m_boundingBoxMin.z;
+	if (spanX <= 0.0f || spanY <= 0.0f || spanZ <= 0.0f)
 	{
-		for (size_t j = 0; j < m_gridDimensions.height; j++)
-		{
-			for (size_t i = 0; i < m_gridDimensions.width; i++)
-			{
-				if (m_volume[linIdx] != -1)
-				{
-					orgQhull::float3qhull tmp;
-					tmp.x = (float)i;
-					tmp.y = (float)j;
-					tmp.z = (float)k;
-					m_convHullVerts.push_back(tmp);
-				}
-				linIdx++;
-			}
-		}
+		fprintf(stderr, "computeConvHull: degenerate bounding box span (%.4f, %.4f, %.4f).\n", spanX, spanY, spanZ);
+		return false;
 	}
-	
-	qhull.runQhull3D(m_convHullVerts, "Qt");
 
+	m_convHullVerts.clear();
+	m_convHullVerts.reserve(m_hullSeedPoints.size());
+
+	const float invSpanX = (float)m_gridDimensions.width / spanX;
+	const float invSpanY = (float)m_gridDimensions.height / spanY;
+	const float invSpanZ = (float)m_gridDimensions.depth / spanZ;
+
+	for (size_t s = 0; s < m_hullSeedPoints.size(); ++s)
+	{
+		const float3 &pt = m_hullSeedPoints[s];
+		int ix = (int)floorf((pt.x - m_boundingBoxMin.x) * invSpanX + 0.5f);
+		int iy = (int)floorf((pt.y - m_boundingBoxMin.y) * invSpanY + 0.5f);
+		int iz = (int)floorf((pt.z - m_boundingBoxMin.z) * invSpanZ + 0.5f);
+
+		if (ix < 0) ix = 0; else if (ix >= (int)m_gridDimensions.width)  ix = (int)m_gridDimensions.width - 1;
+		if (iy < 0) iy = 0; else if (iy >= (int)m_gridDimensions.height) iy = (int)m_gridDimensions.height - 1;
+		if (iz < 0) iz = 0; else if (iz >= (int)m_gridDimensions.depth)  iz = (int)m_gridDimensions.depth - 1;
+
+		orgQhull::float3qhull tmp;
+		tmp.x = (float)ix;
+		tmp.y = (float)iy;
+		tmp.z = (float)iz;
+		m_convHullVerts.push_back(tmp);
+	}
+
+	qhull.runQhull3D(m_convHullVerts, "Qt");
 	return true;
 }
 
 bool Volume3D::fillConvHull()
 {
-	//std::vector< std::pair<orgQhull::float3qhull, double> > facetsNormals;
-	//for each (QhullFacet facet in qhull.facetList().toStdVector())
-	//{
-	//	if (facet.hyperplane().isValid())
-	//	{
-	//		auto coord = facet.hyperplane().coordinates();
-	//		orgQhull::float3qhull normal;
-	//		normal.x = coord[0]; normal.y = coord[1]; normal.z = coord[2];
-	//		double offset = facet.hyperplane().offset();
-	//		facetsNormals.push_back(std::pair<orgQhull::float3qhull, double>(normal, offset));
-	//	}
-	//}
+	// Extract half-space plane equations (nx, ny, nz, offset) from QHull facets
+	// and evaluate voxel membership in parallel on the GPU.
+	std::vector<float4> hullPlanes;
+	hullPlanes.reserve((size_t)qhull.facetCount());
 
-	//QhullPoint center = qhull.origin();
-
-    // TODO: limit iteration to bounding box only
-	printf("Compute inhull.\n");
-	QhullPoint currPoint = qhull.origin(); // using origin as a dummy point to initialize
-	//std::vector<int> isInside(qhull.facetCount(), 0);
 	std::vector<QhullFacet> hullFacets = qhull.facetList().toStdVector();
-    size_t linIdx = 0;
-	for (size_t k = 0; k < m_gridDimensions.depth; k++)
+	for (size_t f = 0; f < hullFacets.size(); ++f)
 	{
-        printf(".");
-        for (size_t j = 0; j < m_gridDimensions.height; j++)
+		if (hullFacets[f].hyperplane().isValid())
 		{
-            for (size_t i = 0; i < m_gridDimensions.width; i++)
-			{
-                currPoint[0] = (float)i; currPoint[1] = (float)j; currPoint[2] = (float)k;
-
-                pointT *point = currPoint.getBaseT();
-                realT dist;
-                int sum = 0;
-                for (const auto &facet : hullFacets) //QhullFacet
-				{
-					qh_distplane(qhull.qh(), point, facet.getBaseT() , &dist);
-					if (dist < (qhull.qh()->min_vertex - 2 * qhull.qh()->DISTround))
-					{
-                        //isInside
-						sum++;
-					}
-				}
-				if (sum != qhull.facetCount()) // point is outside hull
-                    m_volume[linIdx] = -2; //set to -2 to establish the interpolation boundary
-
-				linIdx++;
-			}
+			const coordT *coord = hullFacets[f].hyperplane().coordinates();
+			float4 plane;
+			plane.x = (float)coord[0];
+			plane.y = (float)coord[1];
+			plane.z = (float)coord[2];
+			plane.w = (float)hullFacets[f].hyperplane().offset();
+			hullPlanes.push_back(plane);
 		}
 	}
-	printf("\n");
 
-	// transfer volume
-	int nElems = m_gridDimensions.width * m_gridDimensions.height * m_gridDimensions.depth;
-	printf("CUDA memcpy m_volume to dev_volume.\n");
-	m_cudaStatus = cudaMemcpy(dev_volume, &(m_volume[0]), nElems * sizeof(int), cudaMemcpyHostToDevice);
+	if (hullPlanes.empty())
+		return true;
+
+	if (hullPlanes.size() > m_devHullPlanesCap)
+	{
+		if (dev_hullPlanes)
+		{
+			cudaFree(dev_hullPlanes);
+			dev_hullPlanes = NULL;
+			m_devHullPlanesCap = 0;
+		}
+		m_cudaStatus = cudaMalloc((void**)&dev_hullPlanes, hullPlanes.size() * sizeof(float4));
+		if (m_cudaStatus != cudaSuccess) {
+			fprintf(stderr, "cudaMalloc dev_hullPlanes failed!\n");
+			handleCUDAerror();
+			return false;
+		}
+		m_devHullPlanesCap = hullPlanes.size();
+	}
+
+	m_cudaStatus = cudaMemcpy(dev_hullPlanes, &hullPlanes[0], hullPlanes.size() * sizeof(float4), cudaMemcpyHostToDevice);
 	if (m_cudaStatus != cudaSuccess) {
-		fprintf(stderr, "cudaMemcpy failed!");
+		fprintf(stderr, "cudaMemcpy dev_hullPlanes failed!\n");
 		handleCUDAerror();
 		return false;
 	}
 
-    return true;
+	const float tol = (float)(qhull.qh()->min_vertex - 2.0 * qhull.qh()->DISTround) + 1e-4f;
+	m_cudaStatus = fillConvHullGPU(dev_volume, dev_hullPlanes, (int)hullPlanes.size(), tol, m_gridDimensions);
+	if (m_cudaStatus != cudaSuccess) {
+		fprintf(stderr, "fillConvHullGPU launch failed: %s\n", cudaGetErrorString(m_cudaStatus));
+		handleCUDAerror();
+		return false;
+	}
+
+	m_cudaStatus = cudaDeviceSynchronize();
+	if (m_cudaStatus != cudaSuccess) {
+		fprintf(stderr, "cudaDeviceSynchronize failed after fillConvHullGPU!\n");
+		handleCUDAerror();
+		return false;
+	}
+
+	return true;
 }
 
 bool Volume3D::interpolate()
 {
-    // call kernel
-    printf("CUDA kernel exec: interpolateVolume().\n");
-    m_cudaStatus = interpolateVolume(dev_volume, m_gridDimensions);
-    // Check for any errors launching the kernel
+    int nIters = 0;
+    m_cudaStatus = interpolateVolume(dev_volume, m_gridDimensions, &nIters);
     if (m_cudaStatus != cudaSuccess) {
         fprintf(stderr, "interpolateVolume launch failed: %s\n", cudaGetErrorString(m_cudaStatus));
         handleCUDAerror();
         return false;
     }
-
     return true;
 }
 
 bool Volume3D::xferDeviceToHost()
 {
-	if (m_discretizedObservations.size() != m_observations.size())
-	{
-		m_discretizedObservations.resize(m_observations.size());
-		printf("Resizing m_discretizedObservations to accomodate CUDA array dev_discretizedObservations.\n");
-	}
-	
-	// Copy output vector from GPU buffer to host memory.
-	printf("CUDA memcpy dev_discretizedObservations to m_discretizedObservations.\n");
-	m_cudaStatus = cudaMemcpy(&(m_discretizedObservations[0]), dev_discretizedObservations, m_observations.size() * sizeof(float4), cudaMemcpyDeviceToHost);
-	if (m_cudaStatus != cudaSuccess) {
-		fprintf(stderr, "cudaMemcpy failed!");
-		handleCUDAerror();
-		return false;
-	}
-
-	if (m_obsIndices.size() != m_observations.size())
-	{
-		m_obsIndices.resize(m_observations.size());
-		printf("Resizing m_obsIndices to accomodate CUDA array dev_discretizedObservations.\n");
-	}
-
-	printf("CUDA memcpy dev_obsIndices to m_discretizedObservations.\n");
-	m_cudaStatus = cudaMemcpy(&(m_obsIndices[0]), dev_obsIndices, m_observations.size() * sizeof(int4), cudaMemcpyDeviceToHost);
-	if (m_cudaStatus != cudaSuccess) {
-		fprintf(stderr, "cudaMemcpy failed!");
-		handleCUDAerror();
-		return false;
-	}
-
+	// Transfer the reconstructed volume back to host memory
 	int nElems = m_gridDimensions.width * m_gridDimensions.height * m_gridDimensions.depth;
-	if (m_volume.size() != nElems)
+	if ((int)m_volume.size() != nElems)
 	{
 		m_volume.resize(nElems);
-		printf("Resizing m_volume to accomodate CUDA array dev_volume.\n");
 	}
 
-	printf("CUDA memcpy dev_volume to m_volume, %d x %d x %d.\n", m_gridDimensions.width, m_gridDimensions.height, m_gridDimensions.depth);
 	m_cudaStatus = cudaMemcpy(&(m_volume[0]), dev_volume, nElems * sizeof(int), cudaMemcpyDeviceToHost);
 	if (m_cudaStatus != cudaSuccess) {
 		fprintf(stderr, "cudaMemcpy failed!");
 		handleCUDAerror();
 		return false;
 	}
-
-	// example output
-	printf("Obs     %d: %.2f, %.2f, %.2f, %.2f\n", 0, m_observations[0].x, m_observations[0].y, m_observations[0].z, m_observations[0].w);
-	printf("DiscObs %d: %.2f, %.2f, %.2f, %.2f\n", 0, m_discretizedObservations[0].x, m_discretizedObservations[0].y, m_discretizedObservations[0].z, m_discretizedObservations[0].w);
-	printf("Indices %d: %d  , %d  , %d  , %d  \n", 0, m_obsIndices[0].x, m_obsIndices[0].y, m_obsIndices[0].z, m_obsIndices[0].w);
 
 	return true;
 }
@@ -762,7 +742,8 @@ void Volume3D::handleCUDAerror()
 	cudaFree(dev_observations);
 	cudaFree(dev_discretizedObservations);
 	cudaFree(dev_obsIndices);
-	cudaFree(dev_volume);
+	if (dev_volume) cudaFree(dev_volume);
+	if (dev_hullPlanes) cudaFree(dev_hullPlanes);
 
     exit(123);
 }
